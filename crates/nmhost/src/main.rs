@@ -252,6 +252,20 @@ struct PickAsk {
     token: String,
     choice: usize,
     store_id: Option<String>,
+    #[serde(alias = "audio_lang")]
+    audio_lang: Option<String>,
+}
+
+fn clean_lang_tag(v: &Option<String>) -> Option<String> {
+    v.as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .map(str::to_owned)
 }
 
 /// A download the extension left to the browser: why (a `Declined` code, or `site-access`:
@@ -788,6 +802,7 @@ fn menu_command(
                     token: token(&p.token).ok_or(lookup::USE_WINDOW)?,
                     choice: p.choice,
                     store_id: store(&p.store_id),
+                    audio_lang: clean_lang_tag(&p.audio_lang),
                 }),
                 private: m.private,
                 ..Default::default()
@@ -2392,7 +2407,20 @@ mod tests {
                 token: "abc".into(),
                 choice: 2,
                 store_id: Some("firefox-private".into()),
+                ..Default::default()
             })
+        );
+        let dub_pick: Message =
+            serde_json::from_str(r#"{"videoPick":{"token":"abc","choice":1,"audioLang":"es"}}"#)
+                .unwrap();
+        assert_eq!(
+            menu_command(MenuAsk::Pick, &dub_pick, &rules, "")
+                .unwrap()
+                .video_pick
+                .unwrap()
+                .audio_lang
+                .as_deref(),
+            Some("es")
         );
         assert!(cmd.private && cmd.startup && cmd.wants_reply());
         // No token: answered without asking the app.

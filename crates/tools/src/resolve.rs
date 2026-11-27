@@ -87,6 +87,18 @@ pub struct Format {
     pub channels: Option<f64>,
     /// yt-dlp's `preference`: the site's own ranking, weighed before anything else.
     pub preference: Option<f64>,
+    /// Spoken language tag on this stream (`en`, `es-419`, `ja`), if known (`und` ignored, #1961).
+    pub language: Option<String>,
+    /// yt-dlp's `format_note` (`English (Original)`, `Spanish`, etc.), if any.
+    pub audio_note: Option<String>,
+}
+
+/// One language of sound offered when a video has multiple dubbed audio tracks (#1961).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioTrack {
+    pub code: String,
+    pub name: String,
+    pub original: bool,
 }
 
 /// One line of the choice list: what to show and what to ask yt-dlp for.
@@ -114,6 +126,12 @@ pub struct Choice {
     pub range: Option<String>,
     /// The sound's bitrate in kbit/s (the sound as the site has it, an MP3 at a constant one).
     pub kbps: Option<u32>,
+    /// Chosen sound language tag (`es`, `en`) when several dubs exist (#1961); `None` for single-language videos.
+    pub audio_lang: Option<String>,
+    /// Readable display name of [`Choice::audio_lang`].
+    pub audio_lang_name: Option<String>,
+    /// Whether this choice uses the video's original sound track (when several tracks exist).
+    pub audio_original: bool,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +224,8 @@ struct RawFormat {
     quality: Option<f64>,
     audio_channels: Option<f64>,
     preference: Option<f64>,
+    language: Option<String>,
+    format_note: Option<String>,
     /// yt-dlp leaves out DRM formats when it chooses (unless asked to allow them).
     #[serde(default)]
     has_drm: Option<serde_json::Value>,
@@ -377,6 +397,11 @@ pub fn parse(json: &[u8]) -> Option<Video> {
                 quality: f.quality,
                 channels: f.audio_channels,
                 preference: f.preference,
+                language: clean_lang(f.language),
+                audio_note: f
+                    .format_note
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
             })
             .collect(),
         subtitles: tracks(raw.subtitles),
@@ -547,15 +572,16 @@ pub struct AudioOut {
 }
 
 /// The conversion an audio choice's selector asks for (MP3 #32, Opus and FLAC #70); none for a
-/// video or the original sound.
+/// video or the original sound. Accepts an optional `@<lang>` suffix from [`choices_with_audio`].
 pub fn audio_conversion(selector: &str) -> Option<AudioOut> {
-    if let Some(q) = mp3_quality(selector) {
+    let base = selector.split_once('@').map_or(selector, |(s, _)| s);
+    if let Some(q) = mp3_quality(base) {
         return Some(AudioOut {
             format: "mp3",
             quality: Some(q),
         });
     }
-    match selector {
+    match base {
         OPUS => Some(AudioOut {
             format: "opus",
             quality: None,
@@ -566,6 +592,240 @@ pub fn audio_conversion(selector: &str) -> Option<AudioOut> {
         }),
         _ => None,
     }
+}
+
+/// Normalize a language code from yt-dlp / HLS (`und` or blank becomes `None`).
+pub(crate) fn clean_lang(s: Option<String>) -> Option<String> {
+    let s = s?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("und") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn safe_lang_filter(code: &str) -> Option<&str> {
+    let c = code.trim();
+    (!c.is_empty()
+        && c.len() <= 32
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then_some(c)
+}
+
+/// Spoken language requested inside an audio-conversion selector (`mp3:0@es` -> `Some("es")`).
+pub fn selector_audio_lang(selector: &str) -> Option<&str> {
+    selector
+        .split_once('@')
+        .and_then(|(_, l)| safe_lang_filter(l))
+}
+
+fn base_lang(code: &str) -> &str {
+    code.split(['-', '_']).next().unwrap_or(code)
+}
+
+fn lang_matches(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || base_lang(a).eq_ignore_ascii_case(base_lang(b))
+}
+
+/// Human-readable English display name for a language tag (`es`, `pt-BR`, `zh-Hans`, etc.).
+pub fn audio_language_name(code: &str) -> String {
+    let lower = code.trim().to_ascii_lowercase();
+    let exact = match lower.as_str() {
+        "es-419" => Some("Spanish (Latin America)"),
+        "es-mx" => Some("Spanish (Mexico)"),
+        "es-es" => Some("Spanish (Spain)"),
+        "pt-br" => Some("Portuguese (Brazil)"),
+        "pt-pt" => Some("Portuguese (Portugal)"),
+        "fr-ca" => Some("French (Canada)"),
+        "zh-hans" | "zh-cn" => Some("Chinese (Simplified)"),
+        "zh-hant" | "zh-tw" => Some("Chinese (Traditional)"),
+        _ => None,
+    };
+    if let Some(name) = exact {
+        return name.to_owned();
+    }
+    let primary = base_lang(&lower);
+    let base_name = match primary {
+        "af" => "Afrikaans",
+        "am" => "Amharic",
+        "ar" => "Arabic",
+        "az" => "Azerbaijani",
+        "be" => "Belarusian",
+        "bg" => "Bulgarian",
+        "bn" => "Bangla",
+        "bs" => "Bosnian",
+        "ca" => "Catalan",
+        "cs" => "Czech",
+        "cy" => "Welsh",
+        "da" => "Danish",
+        "de" => "German",
+        "el" => "Greek",
+        "en" => "English",
+        "es" => "Spanish",
+        "et" => "Estonian",
+        "eu" => "Basque",
+        "fa" => "Persian",
+        "fi" => "Finnish",
+        "fil" | "tl" => "Filipino",
+        "fr" => "French",
+        "ga" => "Irish",
+        "gl" => "Galician",
+        "gu" => "Gujarati",
+        "he" | "iw" => "Hebrew",
+        "hi" => "Hindi",
+        "hr" => "Croatian",
+        "hu" => "Hungarian",
+        "hy" => "Armenian",
+        "id" | "in" => "Indonesian",
+        "is" => "Icelandic",
+        "it" => "Italian",
+        "ja" => "Japanese",
+        "ka" => "Georgian",
+        "kk" => "Kazakh",
+        "km" => "Khmer",
+        "kn" => "Kannada",
+        "ko" => "Korean",
+        "lo" => "Lao",
+        "lt" => "Lithuanian",
+        "lv" => "Latvian",
+        "mk" => "Macedonian",
+        "ml" => "Malayalam",
+        "mr" => "Marathi",
+        "ms" => "Malay",
+        "my" => "Burmese",
+        "nb" | "nn" | "no" => "Norwegian",
+        "ne" => "Nepali",
+        "nl" => "Dutch",
+        "pa" => "Punjabi",
+        "pl" => "Polish",
+        "pt" => "Portuguese",
+        "ro" => "Romanian",
+        "ru" => "Russian",
+        "si" => "Sinhala",
+        "sk" => "Slovak",
+        "sl" => "Slovenian",
+        "sq" => "Albanian",
+        "sr" => "Serbian",
+        "sv" => "Swedish",
+        "ta" => "Tamil",
+        "te" => "Telugu",
+        "th" => "Thai",
+        "tr" => "Turkish",
+        "uk" => "Ukrainian",
+        "ur" => "Urdu",
+        "uz" => "Uzbek",
+        "vi" => "Vietnamese",
+        "zh" => "Chinese",
+        _ => "",
+    };
+    if base_name.is_empty() {
+        return code.trim().to_owned();
+    }
+    match lower.split_once(['-', '_']) {
+        Some((_, region)) if !region.is_empty() => {
+            format!("{base_name} ({})", region.to_ascii_uppercase())
+        }
+        _ => base_name.to_owned(),
+    }
+}
+
+/// Sound languages offered by a dubbed/multi-language video (#1961). Returns empty when a video
+/// has at most one audio language so single-language videos stay unchanged.
+pub fn audio_tracks(v: &Video) -> Vec<AudioTrack> {
+    struct Entry {
+        code: String,
+        pref: Option<f64>,
+        note_orig: bool,
+        page_lang: bool,
+        first_seen: usize,
+    }
+    let mut groups: Vec<Entry> = Vec::new();
+    for (idx, f) in v.formats.iter().enumerate().filter(|(_, f)| f.audio) {
+        let Some(code) = f.language.as_deref() else {
+            continue;
+        };
+        let note_orig = f
+            .audio_note
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("original"))
+            || f.id.to_ascii_lowercase().ends_with("-orig");
+        let page_lang = v.language.as_deref().is_some_and(|l| lang_matches(code, l));
+        if let Some(e) = groups
+            .iter_mut()
+            .find(|g| g.code.eq_ignore_ascii_case(code))
+        {
+            if let Some(lp) = f.language_preference {
+                e.pref = Some(e.pref.map_or(lp, |cur| cur.max(lp)));
+            }
+            e.note_orig |= note_orig;
+            e.page_lang |= page_lang;
+        } else {
+            groups.push(Entry {
+                code: code.to_owned(),
+                pref: f.language_preference,
+                note_orig,
+                page_lang,
+                first_seen: idx,
+            });
+        }
+    }
+    if groups.len() <= 1 {
+        return Vec::new();
+    }
+    // Original track wins by explicit original marker, then highest yt-dlp language_preference,
+    // then video's page language, then stream order.
+    let orig_idx = groups
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            a.note_orig
+                .cmp(&b.note_orig)
+                .then(
+                    a.pref
+                        .unwrap_or(-1000.0)
+                        .total_cmp(&b.pref.unwrap_or(-1000.0)),
+                )
+                .then(a.page_lang.cmp(&b.page_lang))
+                .then(b.first_seen.cmp(&a.first_seen))
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let mut tracks: Vec<AudioTrack> = groups
+        .into_iter()
+        .enumerate()
+        .map(|(i, g)| AudioTrack {
+            name: audio_language_name(&g.code),
+            code: g.code,
+            original: i == orig_idx,
+        })
+        .collect();
+    tracks.sort_by(|a, b| {
+        b.original
+            .cmp(&a.original)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    tracks
+}
+
+/// Pick the track matching `preferred` (exact first, then base tag), falling back to the track
+/// marked `original` (or the first track).
+pub fn pick_audio_track<'a>(tracks: &'a [AudioTrack], preferred: &str) -> Option<&'a AudioTrack> {
+    let want = preferred.trim();
+    if !want.is_empty() {
+        if let Some(t) = tracks.iter().find(|t| t.code.eq_ignore_ascii_case(want)) {
+            return Some(t);
+        }
+        if let Some(t) = tracks.iter().find(|t| lang_matches(&t.code, want)) {
+            return Some(t);
+        }
+    }
+    tracks
+        .iter()
+        .find(|t| t.original)
+        .or_else(|| tracks.first())
 }
 
 /// An MP3 choice's selector: `mp3:<kbps>`, the best sound converted to MP3 by ffmpeg at that
@@ -597,9 +857,12 @@ fn audio_container(ext: &str) -> bool {
     )
 }
 
-/// The sound as the site has it: `ba`, or a choice's very format before it (`251/ba`, #801).
+/// The sound as the site has it: `ba`, or a choice's very format before it (`251/ba`, `251/ba[language=es]`, #801).
 pub fn original_sound(selector: &str) -> bool {
-    selector == "ba" || selector.ends_with("/ba")
+    selector == "ba"
+        || selector.starts_with("ba[")
+        || selector.ends_with("/ba")
+        || selector.contains("/ba[")
 }
 
 /// A choice that saves only the sound (no picture to show subtitles on, #68).
@@ -827,21 +1090,54 @@ fn more(a: Option<f64>, b: Option<f64>, default: f64) -> std::cmp::Ordering {
 /// size, bitrate. Without ffmpeg one that comes as a file goes first (#569: an HLS one stays its
 /// raw pieces).
 fn sounds(v: &Video, can_merge: bool) -> Vec<&Format> {
-    let mut out: Vec<&Format> = v.formats.iter().filter(|f| f.audio && !f.video).collect();
-    out.sort_by(|a, b| {
-        (can_merge || !b.hls)
-            .cmp(&(can_merge || !a.hls))
-            .then(more(b.preference, a.preference, 0.0))
-            .then(more(b.language_preference, a.language_preference, -1.0))
-            .then(more(b.quality, a.quality, -1.0))
-            .then(more(b.channels, a.channels, 0.0))
-            .then(sound_rank(b.acodec.as_deref()).cmp(&sound_rank(a.acodec.as_deref())))
-            .then(b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)))
-            .then(more(b.tbr, a.tbr, 0.0))
-            .then(a.hls.cmp(&b.hls))
-            .then(b.id.cmp(&a.id))
-    });
-    out
+    sounds_for(v, can_merge, None)
+}
+
+/// Sounds matching `lang` (exact first, then base tag), falling back to all sounds when `lang` is
+/// `None` or offers no audio-only format in that language.
+fn sounds_for<'a>(v: &'a Video, can_merge: bool, lang: Option<&str>) -> Vec<&'a Format> {
+    let mut all: Vec<&Format> = v.formats.iter().filter(|f| f.audio && !f.video).collect();
+    let sort = |list: &mut Vec<&Format>| {
+        list.sort_by(|a, b| {
+            (can_merge || !b.hls)
+                .cmp(&(can_merge || !a.hls))
+                .then(more(b.preference, a.preference, 0.0))
+                .then(more(b.language_preference, a.language_preference, -1.0))
+                .then(more(b.quality, a.quality, -1.0))
+                .then(more(b.channels, a.channels, 0.0))
+                .then(sound_rank(b.acodec.as_deref()).cmp(&sound_rank(a.acodec.as_deref())))
+                .then(b.size.unwrap_or(0).cmp(&a.size.unwrap_or(0)))
+                .then(more(b.tbr, a.tbr, 0.0))
+                .then(a.hls.cmp(&b.hls))
+                .then(b.id.cmp(&a.id))
+        });
+    };
+    if let Some(want) = lang.map(str::trim).filter(|l| !l.is_empty()) {
+        let mut exact: Vec<&Format> = all
+            .iter()
+            .copied()
+            .filter(|f| {
+                f.language
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(want))
+            })
+            .collect();
+        if !exact.is_empty() {
+            sort(&mut exact);
+            return exact;
+        }
+        let mut base: Vec<&Format> = all
+            .iter()
+            .copied()
+            .filter(|f| f.language.as_deref().is_some_and(|l| lang_matches(l, want)))
+            .collect();
+        if !base.is_empty() {
+            sort(&mut base);
+            return base;
+        }
+    }
+    sort(&mut all);
+    all
 }
 
 /// One video line before it is labelled: the format it downloads and what it shows.
@@ -879,17 +1175,26 @@ fn video_label(
 /// offers (#755: AV1 and VP9 of one height, its HDR and SDR, are each their own), each the very
 /// format it was sized from, merged with the best sound (`audio`) when ffmpeg is there (#801:
 /// the size shown is the size that comes). Without ffmpeg only formats that carry both.
-fn videos(v: &Video, can_merge: bool, audio: Option<&Format>) -> Vec<Choice> {
+fn videos(
+    v: &Video,
+    can_merge: bool,
+    audio: Option<&Format>,
+    want_lang: Option<&str>,
+) -> Vec<Choice> {
     let candidates = v
         .formats
         .iter()
         .filter(|f| f.video && f.height.is_some() && (can_merge || f.audio));
+    let matches_want = |f: &Format| {
+        want_lang.is_some_and(|want| f.language.as_deref().is_some_and(|l| lang_matches(l, want)))
+    };
     // The format that stands for a line: one that comes as a file (an HLS variant's size is
     // its peak bitrate's guess), with an exact size, the bigger; with ffmpeg, a picture alone
     // (merged with the best sound, not with its own).
     let better = |a: &Format, b: &Format| {
         (can_merge && !a.audio)
             .cmp(&(can_merge && !b.audio))
+            .then(matches_want(a).cmp(&matches_want(b)))
             .then(more(a.preference, b.preference, 0.0))
             .then((!a.hls).cmp(&!b.hls))
             .then((a.size.is_some() && !a.approx).cmp(&(b.size.is_some() && !b.approx)))
@@ -989,6 +1294,7 @@ fn videos(v: &Video, can_merge: bool, audio: Option<&Format>) -> Vec<Choice> {
                 codec: l.codec.map(str::to_owned),
                 range: range.map(str::to_owned),
                 kbps: None,
+                ..Default::default()
             }
         })
         .collect()
@@ -1105,6 +1411,7 @@ fn compatible(v: &Video, can_merge: bool, sounds: &[&Format]) -> Option<Choice> 
         codec: Some("H.264".into()),
         range: None,
         kbps: None,
+        ..Default::default()
     })
 }
 
@@ -1112,15 +1419,72 @@ fn compatible(v: &Video, can_merge: bool, sounds: &[&Format]) -> Option<Choice> 
 /// ([`compatible`], #1439), files known only by their type, then the sound: as the site has it
 /// (each type it comes in), and converted to MP3, Opus or FLAC.
 pub fn choices(v: &Video, can_merge: bool) -> Vec<Choice> {
-    let sounds = sounds(v, can_merge);
+    choices_with_audio(v, can_merge, None)
+}
+
+/// [`choices`], using the sound language matching `preferred` when multiple tracks exist
+/// (falling back to the track marked `original`, #1961).
+pub fn choices_for_preferred(v: &Video, can_merge: bool, preferred: &str) -> Vec<Choice> {
+    choices_with_audio(
+        v,
+        can_merge,
+        (!preferred.trim().is_empty()).then_some(preferred),
+    )
+}
+
+fn lang_filtered_selector(selector: &str, lang: &str) -> String {
+    let Some(lang) = safe_lang_filter(lang) else {
+        return selector.to_owned();
+    };
+    let ba = format!("+ba[language={lang}]");
+    let replaced = selector
+        .split('/')
+        .map(|alt| {
+            if alt.contains("+ba") {
+                format!("{}/{}", alt.replace("+ba", &ba), alt)
+            } else {
+                alt.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    // Deduplicate adjacent identical alternatives while keeping order.
+    let mut parts: Vec<String> = Vec::new();
+    for p in replaced.split('/') {
+        if !parts.iter().any(|existing| existing == p) {
+            parts.push(p.to_owned());
+        }
+    }
+    parts.join("/")
+}
+
+/// [`choices`] choosing audio track `audio_lang` (or the original track when `None`/missing)
+/// when the video offers multiple audio languages (#1961). Single-language videos return the
+/// exact same choices as [`choices`].
+pub fn choices_with_audio(v: &Video, can_merge: bool, audio_lang: Option<&str>) -> Vec<Choice> {
+    let tracks = audio_tracks(v);
+    let chosen_track = if tracks.len() >= 2 {
+        pick_audio_track(&tracks, audio_lang.unwrap_or("")).cloned()
+    } else {
+        None
+    };
+    let active_lang = chosen_track
+        .as_ref()
+        .and_then(|t| safe_lang_filter(&t.code));
+    let sounds = sounds_for(v, can_merge, active_lang);
     let best_audio = sounds.first().copied();
-    let mut out = videos(v, can_merge, best_audio);
+    let mut out = videos(v, can_merge, best_audio, active_lang);
     // The one that plays everywhere (#1439), right after the best; not twice when the best is
     // that very download (a site whose every video is H.264 with AAC).
     if let Some(c) = compatible(v, can_merge, &sounds)
         && !out.first().is_some_and(|best| same_download(best, &c))
     {
         out.insert(1.min(out.len()), c);
+    }
+    if let Some(lang) = active_lang {
+        for c in &mut out {
+            c.selector = lang_filtered_selector(&c.selector, lang);
+        }
     }
     // Files whose resolution isn't known (generic sites, a stream's variants with a bitrate
     // only): offered by type, and by bitrate when there are several, best first. Audio
@@ -1165,14 +1529,18 @@ pub fn choices(v: &Video, can_merge: bool) -> Vec<Choice> {
         if !types.insert(a.ext.to_ascii_lowercase()) {
             continue;
         }
+        let fallback_ba = match active_lang {
+            Some(l) => format!("ba[language={l}]/ba"),
+            None => "ba".into(),
+        };
         out.push(Choice {
             // The app shows it in its language (videodlg::choice_label): the site's own file,
             // not converted (#70).
             label: format!("{AUDIO_ORIGINAL} {}", a.ext.to_uppercase()),
             selector: if plain_id(&a.id) {
-                format!("{}/ba", a.id)
+                format!("{}/{fallback_ba}", a.id)
             } else {
-                "ba".into()
+                fallback_ba
             },
             ext: a.ext.clone(),
             size: a.size,
@@ -1187,11 +1555,12 @@ pub fn choices(v: &Video, can_merge: bool) -> Vec<Choice> {
     // MP3, converted by ffmpeg from the best sound (#32): its best variable bitrate, then each
     // constant one. Sizes from the duration (a variable one's is about 245 kbit/s).
     let has_audio = v.formats.iter().any(|f| f.audio);
+    let lang_suffix = active_lang.map_or_else(String::new, |l| format!("@{l}"));
     if can_merge && has_audio {
         let size = |kbps: u32| v.duration.map(|s| (s * f64::from(kbps) * 125.0) as u64);
         out.push(Choice {
             label: format!("{AUDIO_ONLY} MP3 VBR"),
-            selector: format!("{MP3}0"),
+            selector: format!("{MP3}0{lang_suffix}"),
             ext: "mp3".into(),
             size: size(245),
             approx: true,
@@ -1200,7 +1569,7 @@ pub fn choices(v: &Video, can_merge: bool) -> Vec<Choice> {
         for kbps in MP3_RATES {
             out.push(Choice {
                 label: format!("{AUDIO_ONLY} MP3 {kbps} kbps"),
-                selector: format!("{MP3}{kbps}"),
+                selector: format!("{MP3}{kbps}{lang_suffix}"),
                 ext: "mp3".into(),
                 size: size(kbps),
                 approx: true,
@@ -1216,7 +1585,7 @@ pub fn choices(v: &Video, can_merge: bool) -> Vec<Choice> {
             .or_else(|| size(160));
         out.push(Choice {
             label: format!("{AUDIO_ONLY} OPUS"),
-            selector: OPUS.into(),
+            selector: format!("{OPUS}{lang_suffix}"),
             ext: "opus".into(),
             size: opus_size,
             approx: true,
@@ -1225,14 +1594,35 @@ pub fn choices(v: &Video, can_merge: bool) -> Vec<Choice> {
         // FLAC (#70): lossless from a lossy source, about 900 kbit/s for 48 kHz stereo.
         out.push(Choice {
             label: format!("{AUDIO_ONLY} FLAC"),
-            selector: FLAC.into(),
+            selector: format!("{FLAC}{lang_suffix}"),
             ext: "flac".into(),
             size: size(900),
             approx: true,
             ..Default::default()
         });
     }
+    if let Some(track) = chosen_track {
+        for c in &mut out {
+            c.audio_lang = Some(track.code.clone());
+            c.audio_lang_name = Some(track.name.clone());
+            c.audio_original = track.original;
+        }
+    }
     out
+}
+
+/// Whether `ext` is an audio container MDM embeds the video's cover image into with ffmpeg
+/// (`#1962`: MP3, M4A, FLAC and Opus, without re-encoding the sound).
+pub fn supports_cover(ext: &str) -> bool {
+    matches!(
+        ext.trim().to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "flac" | "opus"
+    )
+}
+
+/// Whether `selector` asks only for the sound (converted or as the site has it).
+pub fn is_audio_selector(selector: &str) -> bool {
+    sound_only(selector, "") || selector == "ba/b"
 }
 
 /// The choice [`pick`] made among a video's [`choices`].
@@ -2355,5 +2745,48 @@ mod tests {
         );
         // A choice that names no exact height isn't moved to another one (video.rs, #94).
         assert!(!compatible_selector(true, Some(1080)).contains("[height="));
+    }
+
+    /// #1961: single-language videos return no audio tracks and keep choices identical; dubbed
+    /// multi-language videos list tracks with `(original)` identified, honor preferred language,
+    /// fall back to original, and tag conversion selectors without multi-audio mixing.
+    #[test]
+    fn dubbed_audio_tracks_pick_preferred_and_fallback_to_original() {
+        let single = r#"{"title": "Single", "duration": 60, "formats": [
+            {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "language": "en", "filesize": 100},
+            {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1", "acodec": "none", "filesize": 1000}]}"#;
+        let vs = parse(single.as_bytes()).unwrap();
+        assert!(audio_tracks(&vs).is_empty());
+        assert_eq!(choices_for_preferred(&vs, true, "es"), choices(&vs, true));
+        assert!(choices(&vs, true).iter().all(|c| c.audio_lang.is_none()));
+
+        let multi = r#"{"title": "Dubbed", "duration": 60, "language": "en", "formats": [
+            {"format_id": "140-en", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "language": "en", "language_preference": 10, "format_note": "English (Original)", "filesize": 100},
+            {"format_id": "140-es", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "language": "es", "language_preference": -2, "format_note": "Spanish", "filesize": 110},
+            {"format_id": "140-ja", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "language": "ja", "language_preference": -2, "format_note": "Japanese", "filesize": 120},
+            {"format_id": "401", "ext": "mp4", "height": 1080, "vcodec": "av01.0.09M.10", "acodec": "none", "filesize": 2000}]}"#;
+        let vm = parse(multi.as_bytes()).unwrap();
+        let tracks = audio_tracks(&vm);
+        assert_eq!(tracks.len(), 3);
+        assert!(tracks[0].original && tracks[0].code == "en");
+        assert_eq!(
+            pick_audio_track(&tracks, "es").map(|t| t.code.as_str()),
+            Some("es")
+        );
+        // Preferred language not present -> fallback to original track.
+        assert_eq!(
+            pick_audio_track(&tracks, "de").map(|t| (t.code.as_str(), t.original)),
+            Some(("en", true))
+        );
+        let es_choices = choices_for_preferred(&vm, true, "es");
+        assert!(es_choices[0].selector.starts_with("401+140-es/"));
+        assert!(es_choices[0].selector.contains("+ba[language=es]"));
+        assert_eq!(es_choices[0].size, Some(2110));
+        assert_eq!(es_choices[0].audio_lang.as_deref(), Some("es"));
+        assert!(!es_choices[0].audio_original);
+        let mp3 = es_choices.iter().find(|c| c.ext == "mp3").unwrap();
+        assert_eq!(selector_audio_lang(&mp3.selector), Some("es"));
+        assert!(audio_conversion(&mp3.selector).is_some());
+        assert!(is_audio_selector(&mp3.selector));
     }
 }

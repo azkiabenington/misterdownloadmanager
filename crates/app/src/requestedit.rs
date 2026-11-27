@@ -43,27 +43,7 @@ pub fn choose_agent(opts: &mut mdm_engine::Options, agent: String) {
     opts.own_agent = None;
 }
 
-/// A proxy's address as typed (`host:port`, `http://…`, `socks5://…`) with its scheme, or None
-/// when it isn't one the engine takes.
-pub fn proxy_url(typed: &str) -> Option<String> {
-    let typed = typed.trim().trim_end_matches('/');
-    if typed.is_empty() {
-        return None;
-    }
-    let full = if typed.contains("://") {
-        typed.to_owned()
-    } else {
-        format!("http://{typed}")
-    };
-    let url = url::Url::parse(&full).ok()?;
-    let schemes = ["http", "https", "socks5", "socks5h", "socks4", "socks4a"];
-    (schemes.contains(&url.scheme())
-        && url.host_str().is_some_and(|h| !h.is_empty())
-        && matches!(url.path(), "" | "/")
-        && url.query().is_none()
-        && url.username().is_empty())
-    .then(|| full.trim_end_matches('/').to_owned())
-}
+pub use mdm_ipc::siterules::proxy_url;
 
 /// A download's own settings (`Item::own`) on top of what Options and the site rules gave it.
 pub fn apply_own(
@@ -127,6 +107,8 @@ pub struct RequestEdit {
     /// [`PROXY_CHOICES`]'s index.
     pub proxy: usize,
     pub proxy_addr: String,
+    pub proxy_user: String,
+    pub proxy_pass: String,
     /// Why OK can't take them, shown under the fields.
     pub error: Option<String>,
 }
@@ -140,11 +122,18 @@ pub struct Edited {
     pub browser_like: bool,
     /// As `OwnRequest::proxy`.
     pub proxy: Option<String>,
+    pub proxy_user: String,
+    pub proxy_pass: String,
 }
 
 impl RequestEdit {
     /// A site rule's fields: its own settings and its number of connections (its exception).
     pub fn rule(rule: &siterules::SiteRule, connections: Option<u32>, default: u32) -> Self {
+        let (proxy, proxy_addr) = match rule.proxy.as_deref() {
+            None => (0, String::new()),
+            Some("") => (1, String::new()),
+            Some(addr) => (2, addr.to_owned()),
+        };
         RequestEdit {
             what: For::Rule,
             agent: rule.user_agent.clone(),
@@ -152,8 +141,10 @@ impl RequestEdit {
             own_conns: connections.is_some(),
             conns: connections.unwrap_or(default).to_string(),
             browser_like: rule.browser_like,
-            proxy: 0,
-            proxy_addr: String::new(),
+            proxy,
+            proxy_addr,
+            proxy_user: rule.proxy_user.clone(),
+            proxy_pass: rule.proxy_pass.clone(),
             error: None,
         }
     }
@@ -175,6 +166,8 @@ impl RequestEdit {
             browser_like: false,
             proxy,
             proxy_addr,
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
             error: None,
         }
     }
@@ -196,9 +189,9 @@ impl RequestEdit {
         } else {
             None
         };
-        let proxy = match (self.what, self.proxy) {
-            (For::Download, 1) => Some(String::new()),
-            (For::Download, 2) => match proxy_url(&self.proxy_addr) {
+        let proxy = match self.proxy {
+            1 => Some(String::new()),
+            2 => match proxy_url(&self.proxy_addr) {
                 Some(_) => Some(self.proxy_addr.trim().to_owned()),
                 None => {
                     return Err(crate::i18n::t(
@@ -210,6 +203,15 @@ impl RequestEdit {
             },
             _ => None,
         };
+        let (proxy_user, proxy_pass) = if self.what == For::Rule && self.proxy == 2 {
+            let user = self.proxy_user.trim();
+            if user.chars().any(char::is_control) || self.proxy_pass.chars().any(char::is_control) {
+                return Err(header_error(&HeaderError::BadValue(0)));
+            }
+            (user.to_owned(), self.proxy_pass.clone())
+        } else {
+            (String::new(), String::new())
+        };
         let agent = self.agent.trim();
         if agent.chars().any(char::is_control) {
             return Err(header_error(&HeaderError::BadValue(0)));
@@ -220,6 +222,8 @@ impl RequestEdit {
             connections,
             browser_like: self.what == For::Rule && self.browser_like,
             proxy,
+            proxy_user,
+            proxy_pass,
         })
     }
 
@@ -340,58 +344,93 @@ impl RequestEdit {
         );
         winui::name(&spin, conns_caption);
         y += 31.0;
-        match self.what {
-            For::Rule => {
-                winui::checkbox_light_until(
-                    ui,
-                    o + vec2(14.0, y + 3.0),
-                    &mut self.browser_like,
-                    // i18n: Site rule: check box; on, MDM connects the way a browser does from the first request to these sites, instead of only after a site turned it away ("this site lets only browsers through")
-                    "Always connect the way a browser does",
-                    enabled,
-                    Some(o.x + right),
-                );
-                y += 24.0;
+        if self.what == For::Rule {
+            winui::checkbox_light_until(
+                ui,
+                o + vec2(14.0, y + 3.0),
+                &mut self.browser_like,
+                // i18n: Site rule: check box; on, MDM connects the way a browser does from the first request to these sites, instead of only after a site turned it away ("this site lets only browsers through")
+                "Always connect the way a browser does",
+                enabled,
+                Some(o.x + right),
+            );
+            y += 24.0;
+        }
+        winui::text_right(
+            &p,
+            o.x + col - 8.0,
+            o.y + y + 15.0,
+            crate::i18n::t(labels[1]),
+            ink,
+        );
+        let names: Vec<&str> = PROXY_CHOICES.iter().map(|c| crate::i18n::t(c)).collect();
+        let combo_w = names
+            .iter()
+            .map(|n| winui::text_width(&p, n).ceil() + 36.0)
+            .fold(120.0_f32, f32::max)
+            .min((right - col) * 0.55);
+        if let Some(i) = winui::combo_light(
+            ui,
+            r(o, col, y + 1.0, combo_w, 21.0),
+            &names,
+            self.proxy,
+            enabled,
+            &format!("request-proxy-{}", y0 as i32),
+        ) {
+            self.proxy = i;
+            self.error = None;
+        }
+        let addr_x = col + combo_w + 8.0;
+        let addr = winui::edit_light(
+            ui,
+            r(o, addr_x, y, right - addr_x, 23.0),
+            &mut self.proxy_addr,
+            enabled && self.proxy == 2,
+            false,
+        );
+        winui::name(&addr, crate::i18n::t(PROXY_CHOICES[2]));
+        if addr.changed() {
+            self.error = None;
+        }
+        y += 31.0;
+        if self.what == For::Rule {
+            let login_on = enabled && self.proxy == 2;
+            let login_ink = if login_on { ink } else { LIGHT_DISABLED() };
+            // i18n: Site rule proxy: optional proxy user name
+            let user_label = crate::i18n::t("User:");
+            // i18n: Site rule proxy: optional proxy password
+            let pass_label = crate::i18n::t("Password:");
+            let half = ((right - col) - 10.0) * 0.5;
+            winui::text_right(&p, o.x + col - 8.0, o.y + y + 15.0, user_label, login_ink);
+            let pw_label_w = winui::text_width(&p, pass_label).ceil() + 8.0;
+            let user_w = (half - pw_label_w * 0.5).max(80.0);
+            let user = winui::edit_light(
+                ui,
+                r(o, col, y, user_w, 23.0),
+                &mut self.proxy_user,
+                login_on,
+                false,
+            );
+            winui::name(&user, user_label);
+            let pass_x = col + user_w + pw_label_w + 6.0;
+            winui::text_right(
+                &p,
+                o.x + pass_x - 8.0,
+                o.y + y + 15.0,
+                pass_label,
+                login_ink,
+            );
+            let pass = winui::password_light(
+                ui,
+                r(o, pass_x, y, (right - pass_x).max(60.0), 23.0),
+                &mut self.proxy_pass,
+                login_on,
+            );
+            winui::name(&pass, pass_label);
+            if user.changed() || pass.changed() {
+                self.error = None;
             }
-            For::Download => {
-                winui::text_right(
-                    &p,
-                    o.x + col - 8.0,
-                    o.y + y + 15.0,
-                    crate::i18n::t(labels[1]),
-                    ink,
-                );
-                let names: Vec<&str> = PROXY_CHOICES.iter().map(|c| crate::i18n::t(c)).collect();
-                let combo_w = names
-                    .iter()
-                    .map(|n| winui::text_width(&p, n).ceil() + 36.0)
-                    .fold(120.0_f32, f32::max)
-                    .min((right - col) * 0.55);
-                if let Some(i) = winui::combo_light(
-                    ui,
-                    r(o, col, y + 1.0, combo_w, 21.0),
-                    &names,
-                    self.proxy,
-                    enabled,
-                    &format!("request-proxy-{}", y0 as i32),
-                ) {
-                    self.proxy = i;
-                    self.error = None;
-                }
-                let addr_x = col + combo_w + 8.0;
-                let addr = winui::edit_light(
-                    ui,
-                    r(o, addr_x, y, right - addr_x, 23.0),
-                    &mut self.proxy_addr,
-                    enabled && self.proxy == 2,
-                    false,
-                );
-                winui::name(&addr, crate::i18n::t(PROXY_CHOICES[2]));
-                if addr.changed() {
-                    self.error = None;
-                }
-                y += 31.0;
-            }
+            y += 28.0;
         }
         if let Some(e) = &self.error {
             winui::fit(
@@ -563,6 +602,26 @@ mod tests {
         let read = edit.read(32).unwrap();
         assert!(read.browser_like);
         assert_eq!(read.connections, None, "unticked: the default");
-        assert_eq!(read.proxy, None, "a rule has no proxy");
+        assert_eq!(read.proxy, None, "as in Options by default");
+
+        // Site rule with custom proxy + login (#1960).
+        let with_proxy = mdm_ipc::siterules::SiteRule {
+            site: "*.example.test".into(),
+            proxy: Some("socks5://proxy.example.test:1080".into()),
+            proxy_user: "u".into(),
+            proxy_pass: "s3cret".into(),
+            ..Default::default()
+        };
+        let edit = RequestEdit::rule(&with_proxy, None, 8);
+        assert_eq!(edit.proxy, 2);
+        let read = edit.read(32).unwrap();
+        assert_eq!(
+            read.proxy.as_deref(),
+            Some("socks5://proxy.example.test:1080")
+        );
+        assert_eq!(
+            (read.proxy_user.as_str(), read.proxy_pass.as_str()),
+            ("u", "s3cret")
+        );
     }
 }

@@ -8,7 +8,7 @@ use crate::dialogs::{Outcome, window};
 use crate::icons::Icon;
 use crate::model::Category;
 use crate::regional::DateOrder;
-use crate::settings::{self, ProxyKind, Settings};
+use crate::settings::{self, ProgressMode, ProxyKind, Settings};
 // Pages are laid out in English pixels: `fill` makes each one where it is on screen, `text`
 // starts at an English pen, and a widget given a screen rect (from `r`) turns it back into its
 // English rect (`winui::rect` both ways) before laying out its inside.
@@ -72,9 +72,9 @@ enum Sub {
     Panels(bool, PanelSize, String, String),
     /// General → Keys...: (also take the files the browser would open).
     Keys(bool),
-    /// Downloads → Customize "Download progress" dialog → Edit... (#1041): (show it when a
-    /// download starts).
-    Progress(bool),
+    /// Downloads → Customize "Download progress" dialog → Edit... (#1041, #1966): show
+    /// normally, show minimized, or don't show when a download starts.
+    Progress(ProgressMode),
     /// General → Test browser integration...: the checks, read beside the window (#1218) when it
     /// opened, and again once a Set it up finished.
     Test(crate::extension::Tester),
@@ -91,6 +91,14 @@ enum Sub {
     Passwords(String),
     /// Connection → Site rules... (#1778): the rules, and the one being edited.
     Rules(Box<RulesEdit>),
+    /// Connection → Certificates... (#1964): saved HTTPS certificates the user always trusts.
+    TrustedCerts(Box<TrustedCertsEdit>),
+}
+
+/// Trusted HTTPS certificates window (#1964).
+struct TrustedCertsEdit {
+    entries: Vec<settings::TrustedCertEntry>,
+    list: winui::RowList,
 }
 
 /// One row of Site rules: a rule and its number of connections (the exception under its
@@ -470,6 +478,12 @@ impl OptionsDialog {
                     rows,
                     list: Default::default(),
                     editing,
+                })));
+            }
+            "certs" => {
+                self.sub = Some(Sub::TrustedCerts(Box::new(TrustedCertsEdit {
+                    entries: self.s.trusted_certs.clone(),
+                    list: Default::default(),
                 })));
             }
             _ => {}
@@ -1346,6 +1360,18 @@ impl OptionsDialog {
         winui::checkbox_light(
             ui,
             o + vec2(33.0, 306.0),
+            &mut self.s.one_folder,
+            // i18n: checkbox in Options → Save to: put every download straight in the General folder
+            "One folder for every download",
+            true,
+        )
+        .on_hover_text(crate::i18n::t(
+            // i18n: tooltip of "One folder for every download" in Options → Save to
+            "Checked, every download saves straight into the General folder instead of a category subfolder; per-category folders stay saved if you turn this off later",
+        ));
+        winui::checkbox_light(
+            ui,
+            o + vec2(33.0, 328.0),
             &mut self.s.set_creation_date,
             "Set file creation date as provided by the server",
             true,
@@ -1368,23 +1394,23 @@ impl OptionsDialog {
         );
         winui::checkbox_light(
             ui,
-            o + vec2(33.0, 329.0),
+            o + vec2(33.0, 350.0),
             &mut self.s.mark_downloads,
             "Mark downloaded files as coming from the internet",
             true,
         )
         .on_hover_text(tip);
         // Down by the row above it; its empty bottom shortened by as much.
-        group(ui, o, 21.0, 356.0, 380.0, 96.0, "Temporary directory");
+        group(ui, o, 21.0, 376.0, 380.0, 90.0, "Temporary directory");
         // D-004: no temporary directory — parts are written next to the file, so there is
         // nothing to assemble at the end.
         let none = crate::i18n::t("Not used: file parts are written next to the file");
         let (browse_x, browse_w) =
             winui::buttons_to_right(&p, 390.0, 0.0, &[("Browse", 73.0)], 160.0)[0];
-        readonly(ui, r(o, 30.0, 371.0, browse_x - 6.0 - 30.0, 23.0), none);
+        readonly(ui, r(o, 30.0, 391.0, browse_x - 6.0 - 30.0, 23.0), none);
         winui::button_light(
             ui,
-            r(o, browse_x, 372.0, browse_w, 21.0),
+            r(o, browse_x, 392.0, browse_w, 21.0),
             // i18n: verb: choose a folder
             "Browse",
             ButtonKind::Disabled,
@@ -1393,7 +1419,7 @@ impl OptionsDialog {
         winui::paragraph(
             &p,
             o.x + 30.0,
-            o.y + 409.0,
+            o.y + 422.0,
             crate::i18n::t(
                 "Mister Download Manager writes every connection straight into the final\nfile (a sparse part file next to it), so no temporary directory and no\nassembling step are needed.",
             ),
@@ -1920,11 +1946,22 @@ impl OptionsDialog {
         // connection by site, in their own window; the exceptions above are their numbers.
         // i18n: Options → Connection: button: opens the per-site settings (User-Agent, headers, connections)
         let label = crate::i18n::mark("Site rules...");
-        let w = winui::button_width(&p, label, 103.0).min(250.0);
+        let w = winui::button_width(&p, label, 103.0).min(180.0);
         let rules = winui::button_light(
             ui,
             r(o, 21.0, 437.0, w, 21.0),
             label,
+            ButtonKind::Normal,
+            false,
+        );
+        // i18n: Options → Connection: open the list of permanently trusted HTTPS server certificates (#1964)
+        let certs_label = crate::i18n::t("Certificates...");
+        let certs_w = winui::button_width(&p, certs_label, 96.0).min(148.0);
+        let certs_x = 404.0 - certs_w;
+        let certs = winui::button_light(
+            ui,
+            r(o, certs_x, 437.0, certs_w, 21.0),
+            certs_label,
             ButtonKind::Normal,
             false,
         );
@@ -1938,7 +1975,7 @@ impl OptionsDialog {
             o.y + 452.0,
             about,
             LIGHT_TEXT(),
-            o.x + 404.0,
+            o.x + certs_x - 8.0,
             o.x + 21.0 + w + 8.0,
         );
         if cut {
@@ -1949,6 +1986,12 @@ impl OptionsDialog {
                 rows: rule_rows(&self.s),
                 list: Default::default(),
                 editing: None,
+            })));
+        }
+        if certs.clicked() {
+            self.sub = Some(Sub::TrustedCerts(Box::new(TrustedCertsEdit {
+                entries: self.s.trusted_certs.clone(),
+                list: Default::default(),
             })));
         }
     }
@@ -3305,6 +3348,56 @@ impl OptionsDialog {
             crate::i18n::t("Used by the list of downloads and the Scheduler."),
             LIGHT_DISABLED(),
         );
+        self.preferred_sound_language(ui, o);
+    }
+
+    /// Preferred dubbed/multi-language video sound language (#1961), under Dates and times on
+    /// Regional: defaults to the video's original track when blank or missing on a video.
+    fn preferred_sound_language(&mut self, ui: &mut Ui, o: Pos2) {
+        let p = ui.painter().clone();
+        // i18n: Options → Regional: group box title for preferred audio track language on dubbed videos
+        group(ui, o, 16.0, 350.0, 392.0, 114.0, "Video sound language");
+        let opts = audio_language_options(&self.s.video_audio_lang);
+        let at = opts
+            .iter()
+            .position(|(code, _)| code.eq_ignore_ascii_case(self.s.video_audio_lang.trim()))
+            .unwrap_or(0);
+        // i18n: Options → Regional → Video sound language: label before the language combo box
+        let label = crate::i18n::t("Preferred language:");
+        let (rect, cut) = winui::text_right_within(
+            &p,
+            o.x + 186.0,
+            o.y + 384.0,
+            label,
+            LIGHT_TEXT(),
+            o.x + 30.0,
+        );
+        if cut {
+            winui::full_on_hover(ui, rect, "regional-sound-label", label);
+        }
+        let labels: Vec<&str> = opts.iter().map(|(_, text)| text.as_str()).collect();
+        if let Some(i) = winui::combo_light(
+            ui,
+            r(o, 192.0, 369.0, 200.0, 21.0),
+            &labels,
+            at,
+            true,
+            "opt-audio-lang",
+        ) {
+            self.s.video_audio_lang = opts[i].0.clone();
+        }
+        winui::paragraph(
+            &p,
+            o.x + 30.0,
+            o.y + 404.0,
+            // i18n: Options → Regional → Video sound language: explains fallback to original track
+            crate::i18n::t(
+                "Used when a video offers dubbed sound tracks; falls back to the original track when unavailable.",
+            ),
+            LIGHT_DISABLED(),
+            o.x + 392.0,
+            13.0,
+        );
     }
 
     fn sounds(&mut self, ui: &mut Ui, o: Pos2) {
@@ -4141,7 +4234,7 @@ impl OptionsDialog {
                 ctx,
                 "opt-site-rule",
                 title,
-                [460.0, 326.0],
+                [460.0, 392.0],
                 false,
                 LIGHT_BG(),
                 |ui, o| {
@@ -4209,6 +4302,9 @@ impl OptionsDialog {
                                     user_agent: e.user_agent.unwrap_or_default(),
                                     browser_like: e.browser_like,
                                     headers: e.headers,
+                                    proxy: e.proxy,
+                                    proxy_user: e.proxy_user,
+                                    proxy_pass: e.proxy_pass,
                                 },
                                 connections: e.connections,
                             };
@@ -4636,6 +4732,115 @@ impl OptionsDialog {
                     self.sub = Some(Sub::Rules(edit));
                 }
             }
+            Sub::TrustedCerts(mut edit) => {
+                let out = window(
+                    ctx,
+                    "opt-trusted-certs",
+                    // i18n: window title: permanently trusted HTTPS server certificates (#1964)
+                    "Trusted certificates",
+                    [560.0, 316.0],
+                    false,
+                    LIGHT_BG(),
+                    |ui, o| {
+                        let p = ui.painter().clone();
+                        winui::paragraph(
+                            &p,
+                            o.x + 14.0,
+                            o.y + 20.0,
+                            crate::i18n::t(
+                                // i18n: Trusted certificates window: explanation
+                                "HTTPS servers whose certificate you chose to always trust, checked by server address and SHA-256 fingerprint.",
+                            ),
+                            LIGHT_TEXT(),
+                            o.x + 546.0,
+                            14.0,
+                        );
+                        let rows: Vec<Vec<String>> = edit
+                            .entries
+                            .iter()
+                            .map(|e| {
+                                let server = if e.host.contains(':') {
+                                    format!("[{}]:{}", e.host, e.port)
+                                } else {
+                                    format!("{}:{}", e.host, e.port)
+                                };
+                                vec![
+                                    crate::i18n::ltr(&server),
+                                    e.reason.clone(),
+                                    crate::i18n::ltr(&e.sha256),
+                                ]
+                            })
+                            .collect();
+                        let labels = ["Remove", "Remove all"];
+                        let bw = winui::button_width(&p, winui::widest_label(&p, &labels), 92.0)
+                            .min(160.0);
+                        let bx = 546.0 - bw;
+                        let k = (bx - 8.0 - 14.0) / 432.0;
+                        let col = |right: f32| 14.0 + (right - 14.0) * k;
+                        // i18n: Trusted certificates window: list name for screen readers
+                        edit.list.name = crate::i18n::t("Trusted certificates");
+                        let (_, del_key) = report(
+                            ui,
+                            o,
+                            r(o, 14.0, 62.0, bx - 8.0 - 14.0, 196.0),
+                            &[
+                                // i18n: Trusted certificates: column title
+                                (crate::i18n::mark("Server"), col(168.0)),
+                                // i18n: Trusted certificates: column title
+                                (crate::i18n::mark("Reason"), col(294.0)),
+                                // i18n: Trusted certificates: column title
+                                (crate::i18n::mark("SHA-256"), col(444.0)),
+                            ],
+                            &rows,
+                            &mut edit.list,
+                            true,
+                            "opt-trusted-certs",
+                        );
+                        let sel = edit.list.selected.filter(|i| *i < edit.entries.len());
+                        let on = |b: bool| {
+                            if b {
+                                ButtonKind::Normal
+                            } else {
+                                ButtonKind::Disabled
+                            }
+                        };
+                        let remove = winui::button_light(
+                            ui,
+                            r(o, bx, 62.0, bw, 21.0),
+                            labels[0],
+                            on(sel.is_some()),
+                            false,
+                        )
+                        .clicked()
+                            || del_key;
+                        let clear = winui::button_light(
+                            ui,
+                            r(o, bx, 91.0, bw, 21.0),
+                            labels[1],
+                            on(!edit.entries.is_empty()),
+                            false,
+                        )
+                        .clicked();
+                        if remove && let Some(i) = sel {
+                            edit.entries.remove(i);
+                            if edit.entries.is_empty() {
+                                edit.list.selected = None;
+                            } else {
+                                edit.list.selected = Some(i.min(edit.entries.len() - 1));
+                            }
+                        } else if clear {
+                            edit.entries.clear();
+                            edit.list.selected = None;
+                        }
+                        ok_cancel(ui, o, 392.0, 278.0, true)
+                    },
+                );
+                match out {
+                    Outcome::Open => self.sub = Some(Sub::TrustedCerts(edit)),
+                    Outcome::Done(()) => self.s.trusted_certs = edit.entries,
+                    Outcome::Closed => {}
+                }
+            }
             Sub::Passwords(mut list) => {
                 let out = window(
                     ctx,
@@ -4760,20 +4965,20 @@ impl OptionsDialog {
                     Outcome::Closed => {}
                 }
             }
-            Sub::Progress(mut shown) => {
+            Sub::Progress(mut mode) => {
                 let out = window(
                     ctx,
                     "opt-progress",
                     // i18n: window title: Options → Downloads → Edit... (the progress window's settings)
                     "Download progress dialog",
-                    [400.0, 150.0],
+                    [400.0, 200.0],
                     false,
                     LIGHT_BG(),
-                    |ui, o| progress_dialog(ui, o, &mut shown),
+                    |ui, o| progress_dialog(ui, o, &mut mode),
                 );
                 match out {
-                    Outcome::Open => self.sub = Some(Sub::Progress(shown)),
-                    Outcome::Done(()) => self.s.show_progress = shown,
+                    Outcome::Open => self.sub = Some(Sub::Progress(mode)),
+                    Outcome::Done(()) => self.s.show_progress = mode,
                     Outcome::Closed => {}
                 }
             }
@@ -5615,27 +5820,53 @@ fn read_sites_file(path: &std::path::Path) -> std::io::Result<String> {
 
 /// Downloads → Customize "Download progress" dialog → Edit... (#1041): whether a download's
 /// progress window opens when it starts, and where to find it when it doesn't.
-fn progress_dialog(ui: &mut Ui, o: Pos2, shown: &mut bool) -> Outcome<()> {
+fn progress_dialog(ui: &mut Ui, o: Pos2, mode: &mut ProgressMode) -> Outcome<()> {
     let p = ui.painter().clone();
-    winui::checkbox_light(
+    let normal = winui::radio_light(
         ui,
-        o + vec2(14.0, 16.0),
-        shown,
-        "Show download progress dialog when a download starts",
+        o + vec2(14.0, 18.0),
+        *mode == ProgressMode::Normally,
+        // i18n: Options → Downloads → Download progress dialog: open normally when a download starts
+        "Show normally",
         true,
     );
+    let minimized = winui::radio_light(
+        ui,
+        o + vec2(14.0, 42.0),
+        *mode == ProgressMode::Minimized,
+        // i18n: Options → Downloads → Download progress dialog: open minimized on the taskbar without taking focus
+        "Show minimized",
+        true,
+    );
+    let hidden = winui::radio_light(
+        ui,
+        o + vec2(14.0, 66.0),
+        *mode == ProgressMode::Hidden,
+        // i18n: Options → Downloads → Download progress dialog: don't open when a download starts
+        "Don't show",
+        true,
+    );
+    let key = winui::radio_keys(ui, &[normal.clone(), minimized.clone(), hidden.clone()]);
+    if normal.clicked() || key == Some(0) {
+        *mode = ProgressMode::Normally;
+    } else if minimized.clicked() || key == Some(1) {
+        *mode = ProgressMode::Minimized;
+    } else if hidden.clicked() || key == Some(2) {
+        *mode = ProgressMode::Hidden;
+    }
     winui::paragraph(
         &p,
         o.x + 14.0,
-        o.y + 58.0,
+        o.y + 98.0,
         crate::i18n::t(
-            "When it is off, downloads go on in the main window's list. Double-click one there to see its progress.",
+            // i18n: description inside Options → Downloads → Customize "Download progress" dialog
+            "Minimized downloads start on the taskbar without taking focus. When off, downloads go on in the main window's list; double-click one there to see its progress.",
         ),
         LIGHT_TEXT(),
         o.x + 386.0,
         14.0,
     );
-    ok_cancel(ui, o, 232.0, 117.0, true)
+    ok_cancel(ui, o, 232.0, 166.0, true)
 }
 
 pub(crate) fn ok_cancel(ui: &mut Ui, o: Pos2, x: f32, y: f32, valid: bool) -> Outcome<()> {
@@ -6251,6 +6482,33 @@ fn snooze_line(ui: &mut Ui, p: &egui::Painter, o: Pos2, until: crate::finish::Un
     )
 }
 
+fn audio_language_options(current: &str) -> Vec<(String, String)> {
+    let mut langs: Vec<(String, String)> = crate::i18n::languages()
+        .into_iter()
+        .map(|(_, code, native)| {
+            let english = crate::i18n::info(code).map_or(native, |i| i.english);
+            let label = if english.eq_ignore_ascii_case(native) {
+                english.to_owned()
+            } else {
+                format!("{english} — {native}")
+            };
+            (code.to_owned(), label)
+        })
+        .collect();
+    langs.sort_by_key(|a| a.1.to_lowercase());
+    let cur = current.trim();
+    if !cur.is_empty() && !langs.iter().any(|(c, _)| c.eq_ignore_ascii_case(cur)) {
+        langs.push((cur.to_owned(), mdm_tools::resolve::audio_language_name(cur)));
+    }
+    let mut out = vec![(
+        String::new(),
+        // i18n: first choice in Options → Regional → Preferred sound language
+        crate::i18n::t("Original (video's own language)").to_owned(),
+    )];
+    out.extend(langs);
+    out
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -6428,7 +6686,7 @@ mod tests {
     fn edit_opens_the_download_progress_dialog() {
         let ctx = context();
         let settings = Settings {
-            show_progress: false,
+            show_progress: ProgressMode::Hidden,
             ..Settings::default()
         };
         let mut dlg = OptionsDialog::new(&settings, std::path::Path::new("."), Vec::new());
@@ -6441,27 +6699,62 @@ mod tests {
         });
         assert!(dlg.sub.is_none());
         click(&ctx, edit.center(), |ui| dlg.downloads(ui, Pos2::ZERO));
-        assert!(matches!(dlg.sub, Some(Sub::Progress(false))));
+        assert!(matches!(dlg.sub, Some(Sub::Progress(ProgressMode::Hidden))));
     }
 
-    /// #1041: its check box turns the progress window off, and OK keeps it.
+    /// #1041 & #1966: its radios pick normally, minimized, or off, and OK keeps it.
     #[test]
-    fn the_download_progress_dialog_turns_the_window_off() {
+    fn the_download_progress_dialog_switches_modes() {
         let ctx = context();
-        let mut shown = true;
+        let mut mode = ProgressMode::Normally;
         let mut out = Outcome::Open;
         frame(&ctx, Vec::new(), |ui| {
-            out = progress_dialog(ui, Pos2::ZERO, &mut shown)
+            out = progress_dialog(ui, Pos2::ZERO, &mut mode)
         });
-        click(&ctx, pos2(20.0, 22.0), |ui| {
-            out = progress_dialog(ui, Pos2::ZERO, &mut shown);
+        click(&ctx, pos2(20.0, 48.0), |ui| {
+            out = progress_dialog(ui, Pos2::ZERO, &mut mode);
         });
-        assert!(!shown);
+        assert_eq!(mode, ProgressMode::Minimized);
         assert!(matches!(out, Outcome::Open));
-        click(&ctx, pos2(268.0, 127.0), |ui| {
-            out = progress_dialog(ui, Pos2::ZERO, &mut shown);
+        click(&ctx, pos2(20.0, 72.0), |ui| {
+            out = progress_dialog(ui, Pos2::ZERO, &mut mode);
+        });
+        assert_eq!(mode, ProgressMode::Hidden);
+        click(&ctx, pos2(268.0, 176.0), |ui| {
+            out = progress_dialog(ui, Pos2::ZERO, &mut mode);
         });
         assert!(matches!(out, Outcome::Done(())));
-        assert!(!shown);
+        assert_eq!(mode, ProgressMode::Hidden);
+    }
+
+    #[test]
+    fn preferred_audio_language_options_include_original_and_preserve_custom_tags() {
+        let opts = audio_language_options("");
+        assert_eq!(opts[0].0, "");
+        assert!(opts.iter().any(|(c, _)| c == "es"));
+        assert!(opts.iter().any(|(c, _)| c == "en"));
+        let custom = audio_language_options("es-419");
+        assert!(custom.iter().any(|(c, _)| c == "es-419"));
+    }
+
+    #[test]
+    fn certificates_button_opens_trusted_certs_modal() {
+        let ctx = context();
+        let settings = Settings {
+            trusted_certs: vec![crate::settings::TrustedCertEntry {
+                host: "self.example.test".into(),
+                port: 8443,
+                sha256: mdm_engine::format_sha256(&[0x11; 32]),
+                reason: "self-signed".into(),
+                added_at: 100,
+            }],
+            ..Settings::default()
+        };
+        let mut dlg = OptionsDialog::new(&settings, std::path::Path::new("."), Vec::new())
+            .with_window("certs");
+        assert!(matches!(dlg.sub, Some(Sub::TrustedCerts(ref e)) if e.entries.len() == 1));
+        frame(&ctx, Vec::new(), |ui| {
+            dlg.connection(ui, Pos2::ZERO);
+        });
     }
 }

@@ -76,6 +76,8 @@ struct Fmt {
     acodec: Option<String>,
     /// Kbit/s.
     tbr: Option<f64>,
+    language: Option<String>,
+    default_audio: bool,
 }
 
 impl Fmt {
@@ -120,6 +122,9 @@ impl Master {
             let (kind, group, name) = (kind.clone(), group.clone(), name.clone());
             let uri = media.get("URI").cloned();
             let language = media.get("LANGUAGE").cloned();
+            let default_audio = media
+                .get("DEFAULT")
+                .is_some_and(|v| v.eq_ignore_ascii_case("YES"));
             groups.entry(group.clone()).or_default().push(media);
             match (kind.as_str(), uri) {
                 ("SUBTITLES", Some(_)) => {
@@ -139,6 +144,8 @@ impl Master {
                     vcodec: Some("none".into()),
                     acodec: None,
                     tbr: None,
+                    language,
+                    default_audio,
                 }),
                 _ => {}
             }
@@ -209,6 +216,8 @@ impl Master {
                 vcodec,
                 acodec,
                 tbr: Some(rate),
+                language: None,
+                default_audio: false,
             });
             if formats.len() > MAX_FORMATS {
                 return None;
@@ -284,6 +293,8 @@ impl Master {
                 hls: true,
                 vcodec: f.vcodec.clone(),
                 acodec: f.acodec.clone(),
+                language: crate::resolve::clean_lang(f.language.clone()),
+                language_preference: f.default_audio.then_some(1.0),
                 // SDR, as yt-dlp says of a picture of no HDR codec (the ones it reads as HDR
                 // are refused: `codecs`).
                 ..Default::default()
@@ -925,9 +936,13 @@ mod tests {
                 first,
                 "{case}: the length's playlist"
             );
-            let ours = master
+            let mut ours = master
                 .video(&fixture(case, "media.m3u8"))
                 .unwrap_or_else(|| panic!("{case}: no video"));
+            for f in &mut ours.formats {
+                f.language = None;
+                f.language_preference = None;
+            }
             let theirs = crate::resolve::parse(fixture(case, "ytdlp.json").as_bytes()).unwrap();
             let ids = |v: &Video| v.formats.iter().map(|f| f.id.clone()).collect::<Vec<_>>();
             assert_eq!(ids(&ours), ids(&theirs), "{case}: order");
@@ -953,6 +968,32 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    #[test]
+    fn rendition_languages_and_default_preference_are_read() {
+        let url = Url::parse("http://127.0.0.1:8094/group.m3u8").unwrap();
+        let master = Master::parse(&fixture("group", "master.m3u8"), &url).unwrap();
+        let video = master.video(&fixture("group", "media.m3u8")).unwrap();
+        let audio_langs: Vec<_> = video
+            .formats
+            .iter()
+            .filter(|f| f.audio && !f.video)
+            .map(|f| (f.id.as_str(), f.language.as_deref(), f.language_preference))
+            .collect();
+        assert_eq!(
+            audio_langs,
+            vec![
+                ("aac-Deutsch", Some("de"), None),
+                ("aac-English", Some("en"), Some(1.0)),
+            ]
+        );
+        let tracks = crate::resolve::audio_tracks(&video);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].code, "en");
+        assert!(tracks[0].original);
+        assert_eq!(tracks[1].code, "de");
+        assert!(!tracks[1].original);
     }
 
     const MASTER: &str = "#EXTM3U\n\

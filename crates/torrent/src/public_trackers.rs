@@ -77,6 +77,19 @@ pub fn add_to(torrent: &[u8], list: &[String]) -> Option<Vec<u8>> {
     trackers::add(torrent, &kept).filter(|out| out != torrent)
 }
 
+/// Combine two tracker lists without duplicates, keeping each non-empty trimmed entry in order
+/// (#1959).
+pub fn combine(first: &[String], second: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(first.len() + second.len());
+    for t in first.iter().chain(second) {
+        let t = t.trim();
+        if !t.is_empty() && !out.iter().any(|seen| seen == t) {
+            out.push(t.to_owned());
+        }
+    }
+    out
+}
+
 /// The list as last fetched, and when: what the app keeps in the torrent data folder
 /// ([`CACHE_FILE`]). Times are Unix seconds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -261,6 +261,171 @@ pub fn split_chapters() -> bool {
     SPLIT_CHAPTERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Download video's Embed cover for audio-only downloads (#1962): on unless the app says
+/// otherwise ([`set_audio_cover`]).
+static AUDIO_COVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether audio-only downloads started from now on embed the site's video thumbnail via ffmpeg.
+pub fn set_audio_cover(on: bool) {
+    AUDIO_COVER.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Arguments that fetch only the site's video thumbnail into `thumb_dir` without invoking
+/// yt-dlp's own embedder (#1962: MDM embeds it via ffmpeg cleanly across MP3, M4A, FLAC and
+/// Opus without mutagen or re-encoding the sound).
+fn thumbnail_args(cover: bool, is_audio: bool, ffmpeg: bool, thumb_dir: &Path) -> Vec<String> {
+    if !cover || !is_audio || !ffmpeg {
+        return Vec::new();
+    }
+    vec![
+        "--write-thumbnail".into(),
+        "--no-embed-thumbnail".into(),
+        "-P".into(),
+        format!("thumbnail:{}", thumb_dir.to_string_lossy()),
+        "-o".into(),
+        "thumbnail:cover.%(ext)s".into(),
+    ]
+}
+
+fn find_thumbnail(dir: &Path) -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.metadata().is_ok_and(|m| m.len() > 0)
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| !matches!(e.to_ascii_lowercase().as_str(), "part" | "ytdl"))
+        })
+        .collect();
+    files.sort();
+    files.into_iter().next()
+}
+
+/// Embed `thumb` as cover art (`attached_pic`) into `audio` via `ffmpeg` without re-encoding
+/// the audio stream (#1962: supports MP3, M4A, FLAC and Opus).
+fn embed_audio_cover(ffmpeg: &Path, audio: &Path, thumb: &Path) -> Result<(), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ext = audio
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !crate::resolve::supports_cover(&ext) {
+        return Ok(());
+    }
+    let dir = audio.parent().unwrap_or_else(|| Path::new("."));
+    let len = std::fs::metadata(audio).map_or(0, |m| m.len());
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".mdm-cover-{}-{n}.{ext}", std::process::id()));
+    let mut cmd = crate::proc::program(ffmpeg);
+    cmd.args(["-v", "error", "-nostdin", "-y", "-i"])
+        .arg(ff_file(audio))
+        .arg("-i")
+        .arg(ff_file(thumb))
+        .args([
+            "-map",
+            "0:a",
+            "-map",
+            "1:v:0",
+            "-map_metadata",
+            "0",
+            "-c:a",
+            "copy",
+            "-c:v",
+            "mjpeg",
+            "-pix_fmt",
+            "yuvj420p",
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-disposition:v:0",
+            "attached_pic",
+            "-metadata:s:v:0",
+            "title=Album cover",
+            "-metadata:s:v:0",
+            "comment=Cover (front)",
+        ]);
+    if ext == "mp3" {
+        cmd.args(["-id3v2_version", "3"]);
+    }
+    cmd.arg(ff_file(&temp));
+    let timeout = Duration::from_secs(120 + len / (2 << 20));
+    let res = proc::output(cmd, "ffmpeg", timeout)
+        .map_err(|e| e.to_string())
+        .and_then(|_| {
+            if std::fs::metadata(&temp).is_ok_and(|m| m.len() > 0) {
+                Ok(())
+            } else {
+                Err("ffmpeg produced an empty file".into())
+            }
+        })
+        .and_then(|()| retrying(|| std::fs::rename(&temp, audio)).map_err(|e| e.to_string()));
+    if res.is_err() {
+        let _ = retrying(|| removed(&temp));
+    }
+    res
+}
+
+fn maybe_embed_cover(
+    cover_dir: Option<&Path>,
+    ffmpeg: Option<&Path>,
+    audio: &Path,
+    progress: &Mutex<Progress>,
+) {
+    let (Some(dir), Some(ffmpeg)) = (cover_dir, ffmpeg) else {
+        return;
+    };
+    let Some(thumb) = find_thumbnail(dir) else {
+        return;
+    };
+    let ext = audio
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !crate::resolve::supports_cover(&ext) {
+        note(
+            progress,
+            format!(
+                "Saved without cover art: {} files do not hold an embedded cover",
+                ext.to_uppercase()
+            ),
+        );
+        return;
+    }
+    if let Err(e) = embed_audio_cover(ffmpeg, audio, &thumb) {
+        note(progress, format!("Saved without cover art: {e}"));
+    }
+}
+
+struct ThumbDir(PathBuf);
+
+impl ThumbDir {
+    fn create() -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        for _ in 0..8 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                crate::workdir::temp_dir().join(format!("mdm-thumb-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "thumbnail temporary folder already exists",
+        ))
+    }
+}
+
+impl Drop for ThumbDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The chapters a video's page lists, put into the file (#827): `--embed-chapters` on yt-dlp's
 /// last run, the one that merges and fixes the file up (after MDM's engine too). Only with ffmpeg,
 /// which writes them, and for a video or the sound as the site has it, not a conversion to MP3,
@@ -1853,6 +2018,7 @@ fn supervise(
     saved: Option<&mdm_engine::FileHook>,
     recorder: &Recorder,
     part: Option<&PartRun>,
+    cover_dir: Option<&Path>,
 ) {
     // The first run only: a run after it looks the page up afresh (links expire).
     let mut preloaded = preloaded;
@@ -1938,6 +2104,7 @@ fn supervise(
                     Some(run) => finished_live(run, f, quality.as_deref(), recorder, progress),
                     None => f,
                 };
+                maybe_embed_cover(cover_dir, recorder.ffmpeg.as_deref(), &f, progress);
                 done(progress, saved, f, problems, chapter_files);
                 return;
             }
@@ -1945,7 +2112,10 @@ fn supervise(
                 // Every process of yt-dlp's ended first: until then its ffmpeg holds the file.
                 end(child);
                 match finish_recording(&ours, said, recorder.ffmpeg.as_deref(), progress) {
-                    Saved::Done(f) => done(progress, saved, f, Vec::new(), Vec::new()),
+                    Saved::Done(f) => {
+                        maybe_embed_cover(cover_dir, recorder.ffmpeg.as_deref(), &f, progress);
+                        done(progress, saved, f, Vec::new(), Vec::new());
+                    }
                     Saved::Stopped => {
                         let mut p = progress.lock().unwrap();
                         p.speed = 0.0;
@@ -3679,7 +3849,10 @@ impl VideoJob {
         // An MP3, Opus or FLAC choice (#32, #70): the best sound, converted by ffmpeg.
         let convert = crate::resolve::audio_conversion(selector);
         let format = if convert.is_some() {
-            "ba/b".to_owned()
+            match crate::resolve::selector_audio_lang(selector) {
+                Some(lang) => format!("ba[language={lang}]/ba/b"),
+                None => "ba/b".to_owned(),
+            }
         } else if ffmpeg.is_none() {
             // A format that comes as a file first (#569): without ffmpeg an HLS stream stays
             // its raw pieces.
@@ -3813,7 +3986,7 @@ impl VideoJob {
         }
         // Whose cookies yt-dlp has, for the log (#229): the browser's name only, never a
         // cookie or the profile (a folder may name the person).
-        let events = match proc::browser_cookies() {
+        let mut events = match proc::browser_cookies() {
             Some(b) if !browser.private && cookies.is_none() => vec![(
                 std::time::SystemTime::now(),
                 format!(
@@ -3823,6 +3996,34 @@ impl VideoJob {
             )],
             _ => Vec::new(),
         };
+        let is_audio = crate::resolve::is_audio_selector(selector);
+        let wants_cover = AUDIO_COVER.load(std::sync::atomic::Ordering::Relaxed) && is_audio;
+        let cover_dir = if wants_cover && ffmpeg.is_some() {
+            match ThumbDir::create() {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    events.push((
+                        std::time::SystemTime::now(),
+                        format!("Saved without cover art: cannot make a temporary folder ({e})"),
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if wants_cover && ffmpeg.is_none() {
+            events.push((
+                std::time::SystemTime::now(),
+                "Saved without cover art: ffmpeg is not installed".into(),
+            ));
+        }
+        if let Some(dir) = cover_dir.as_ref() {
+            ours.extend(thumbnail_args(true, true, true, &dir.0));
+            for a in &ours[ours.len() - 6..] {
+                proc::safe(a)?;
+            }
+        }
         let progress = Arc::new(Mutex::new(Progress {
             state: State::Running,
             downloaded: 0,
@@ -3877,6 +4078,7 @@ impl VideoJob {
                 // The cookie file lives as long as the run, and so do the helpers held.
                 let _cookies = cookies;
                 let _hold = hold;
+                let _cover_dir = cover_dir;
                 // A panic in here must not leave the download "running" forever.
                 let run = std::panic::AssertUnwindSafe(|| {
                     supervise(
@@ -3893,6 +4095,7 @@ impl VideoJob {
                         saved.as_ref(),
                         &recorder,
                         part.as_ref(),
+                        _cover_dir.as_ref().map(|d| d.0.as_path()),
                     )
                 });
                 if std::panic::catch_unwind(run).is_err() {
@@ -4748,6 +4951,130 @@ mod tests {
         assert!(!args.contains(&"--trim-filenames".to_owned()));
         assert!(split_chapter_args(false, true, folder, "Clip").is_empty());
         assert!(split_chapter_args(true, false, folder, "Clip").is_empty());
+    }
+
+    #[test]
+    fn thumbnail_arguments() {
+        let dir = Path::new("/tmp/thumb");
+        let args = thumbnail_args(true, true, true, dir);
+        assert_eq!(
+            args,
+            [
+                "--write-thumbnail",
+                "--no-embed-thumbnail",
+                "-P",
+                "thumbnail:/tmp/thumb",
+                "-o",
+                "thumbnail:cover.%(ext)s"
+            ]
+        );
+        assert!(thumbnail_args(false, true, true, dir).is_empty());
+        assert!(thumbnail_args(true, false, true, dir).is_empty());
+        assert!(thumbnail_args(true, true, false, dir).is_empty());
+    }
+
+    #[test]
+    fn audio_cover_without_ffmpeg_logs_why_and_saves_without_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let prev = AUDIO_COVER.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let job = VideoJob::start(
+            Path::new("yt-dlp-missing"),
+            "https://video.example/song",
+            "140/ba",
+            dir.path(),
+            "Song",
+            None,
+            None,
+            None,
+            &proc::FromBrowser::default(),
+            &Subs::default(),
+            None,
+        )
+        .unwrap();
+        AUDIO_COVER.store(prev, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            job.progress()
+                .events
+                .iter()
+                .any(|(_, msg)| msg.contains("Saved without cover art") && msg.contains("ffmpeg")),
+            "{:?}",
+            job.progress().events
+        );
+    }
+
+    #[test]
+    fn embed_cover_supports_mp3_m4a_flac_opus_without_reencoding_audio() {
+        let Some(ffmpeg) = crate::system::installed("ffmpeg").map(|i| i.exe) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let thumb = d.join("cover.png");
+        let status = std::process::Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=63x41:d=0.1,format=rgba",
+                "-frames:v",
+                "1",
+            ])
+            .arg(&thumb)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for (ext, codec) in [
+            ("mp3", "libmp3lame"),
+            ("m4a", "aac"),
+            ("flac", "flac"),
+            ("opus", "libopus"),
+        ] {
+            let audio = d.join(format!("song.{ext}"));
+            let s = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=0.3",
+                    "-c:a",
+                    codec,
+                    "-metadata",
+                    "title=Track Title",
+                ])
+                .arg(&audio)
+                .status()
+                .unwrap();
+            assert!(s.success(), "{ext}");
+            embed_audio_cover(&ffmpeg, &audio, &thumb).expect(ext);
+            assert!(audio.is_file());
+            if let Some(probe) = ffprobe_of(&ffmpeg) {
+                let out = std::process::Command::new(&probe)
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_name,codec_type:stream_disposition=attached_pic",
+                        "-of",
+                        "compact",
+                    ])
+                    .arg(&audio)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    stdout.contains("codec_type=audio")
+                        && stdout.contains("codec_name=mjpeg")
+                        && stdout.contains("disposition:attached_pic=1"),
+                    "{ext}: {stdout}"
+                );
+            }
+        }
     }
 
     /// A folder so deep that a chapter's title has no room left: the chapters are named by their

@@ -320,6 +320,14 @@ impl PlaylistView {
             .is_some_and(|p| mdm_tools::resolve::audio_conversion(&p.selector).is_some())
     }
 
+    /// Whether the chosen playlist sound format can hold an embedded cover image (#1962).
+    pub fn supports_cover(&self) -> bool {
+        let picks = picks(true);
+        picks
+            .get(self.pick.min(picks.len().saturating_sub(1)))
+            .is_some_and(|p| p.sound_only() && mdm_tools::resolve::supports_cover(p.ext))
+    }
+
     /// Fewer listed than the site says the list has.
     fn short(&self) -> bool {
         self.total.is_some_and(|t| (self.entries.len() as u64) < t)

@@ -153,6 +153,9 @@ pub struct Imported {
     /// its "Download all links": Link grabber hides it while "Hide images located on this web
     /// page" is ticked.
     pub page_image: bool,
+    /// File name given in an `.ef2` block's `filename:` line (#1963), sanitized to a single plain
+    /// file name (no folder parts).
+    pub file_name: Option<String>,
 }
 
 /// One address per line.
@@ -221,6 +224,7 @@ fn ef2_blocks(text: &str) -> Vec<Imported> {
                         "referer" => d.referer = Some(v),
                         "cookie" => d.cookies = Some(v),
                         "user-agent" => d.user_agent = Some(v),
+                        "filename" => d.file_name = plain_file_name(&v),
                         _ => {}
                     }
                 }
@@ -228,6 +232,29 @@ fn ef2_blocks(text: &str) -> Vec<Imported> {
         }
     }
     out
+}
+
+/// Strip folder parts (`/`, `\`, `..\`, drive letters) and unsafe characters from an imported
+/// `filename:` value so only a plain safe single file name remains (#1963).
+fn plain_file_name(raw: &str) -> Option<String> {
+    let tail = raw.trim().rsplit(['/', '\\']).next()?.trim();
+    let tail = if tail.len() >= 2
+        && tail.as_bytes()[0].is_ascii_alphabetic()
+        && tail.as_bytes()[1] == b':'
+    {
+        tail[2..].trim()
+    } else {
+        tail
+    };
+    let clean: String = tail
+        .chars()
+        .filter(|c| !mdm_engine::naming::is_format_char(*c))
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() || clean.trim_matches(['.', ' ']).is_empty() {
+        return None;
+    }
+    Some(mdm_engine::naming::sanitize(clean))
 }
 
 fn downloadable(url: &str) -> bool {
@@ -499,6 +526,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn ef2_filename_lines_keep_safe_plain_names() {
+        let ef2 = "<\r\nhttps://upos.example.org/1225296974-1-30112.m4s\r\n\
+                   filename: 01 - Title: Episode?.mp4\r\nreferer: https://www.bilibili.com/\r\n>\r\n\
+                   <\r\nhttps://upos.example.org/1225296974-1-30280.m4s\r\n\
+                   filename: ..\\..\\nested/dir/01 - Title.m4a\r\n>\r\n\
+                   <\r\nhttps://dl.example.org/a.bin\r\n\
+                   filename: C:\\temp\\evil\\con.exe\r\n>\r\n\
+                   <\r\nhttps://dl.example.org/b.bin\r\n\
+                   filename: D:relative.zip\r\n>\r\n\
+                   <\r\nhttps://dl.example.org/ignored.bin\r\n\
+                   filename: ../..\r\n>\r\n\
+                   <\r\nhttps://dl.example.org/trailing.bin\r\n\
+                   filename: folder/\r\n>\r\n";
+        let got = import(ef2);
+        assert_eq!(got.len(), 6);
+        assert_eq!(
+            got[0].file_name.as_deref(),
+            Some("01 - Title_ Episode_.mp4")
+        );
+        assert_eq!(got[1].file_name.as_deref(), Some("01 - Title.m4a"));
+        assert_eq!(got[2].file_name.as_deref(), Some("_con.exe"));
+        assert_eq!(got[3].file_name.as_deref(), Some("relative.zip"));
+        assert_eq!(got[4].file_name, None);
+        assert_eq!(got[5].file_name, None);
     }
 
     #[test]

@@ -184,6 +184,8 @@ pub struct Options {
     pub ftp_passive: bool,
     /// Certificates (DER) trusted besides the system's for FTPS and HTTPS (tests' own CA).
     pub extra_roots: Vec<Vec<u8>>,
+    /// Server certificates explicitly trusted by the user for `(host, port, sha256)` (#1964).
+    pub trusted_certs: Vec<crate::tls::TrustedCert>,
     /// Send every request as POST with this body, the Content-Type coming from the headers (a
     /// browser form's download). Redirects go as in browsers: 301, 302 and 303 turn it into a
     /// GET without the body (and without its Content-Type), 307 and 308 keep both. A POST may
@@ -312,6 +314,7 @@ impl Default for Options {
             replace_existing: false,
             ftp_passive: true,
             extra_roots: Vec::new(),
+            trusted_certs: Vec::new(),
             post: None,
             on_file_created: None,
             expected_type: None,
@@ -485,7 +488,7 @@ pub enum Error {
     /// The server's certificate was refused (expired, not trusted, for another name): what a
     /// browser warns about. Retrying won't help, and there is no way around it (#762).
     #[error("{0}")]
-    Certificate(crate::tls::CertProblem),
+    Certificate(Box<crate::tls::CertDetails>),
 }
 
 /// What failed on the network (`Error::Net`).
@@ -669,8 +672,8 @@ impl From<reqwest::Error> for Error {
         if crate::tls::is_no_roots(&e) {
             return Error::NoCertificates;
         }
-        if let Some(problem) = crate::tls::certificate_problem(&e) {
-            return Error::Certificate(problem);
+        if let Some(details) = crate::tls::certificate_details(&e) {
+            return Error::Certificate(Box::new(details));
         }
         Error::Http(Arc::new(e))
     }
@@ -2088,18 +2091,12 @@ fn client_with(
     follow: bool,
 ) -> Result<Client, Error> {
     let port = url.port_or_known_default().unwrap_or(443);
+    let tls_port = Arc::new(std::sync::atomic::AtomicU16::new(port));
     let route = &opts.route;
     // An IP address in the URL never reaches the resolver, which drops what the chosen adapter
     // can't reach (#35): check it here.
     net::check_url(route, url)?;
-    let mut builder = Client::builder();
-    if !opts.extra_roots.is_empty() {
-        builder = builder.tls_certs_merge(
-            opts.extra_roots
-                .iter()
-                .filter_map(|der| reqwest::Certificate::from_der(der).ok()),
-        );
-    }
+    let builder = Client::builder();
     // With an adapter chosen, the system's proxy is looked up now, so that it can be checked
     // (and a proxy on this computer recognised) like the others.
     let system = match (&opts.proxy, route.is_any()) {
@@ -2201,6 +2198,12 @@ fn client_with(
         || (net::is_this_computer(url.host_str().unwrap_or_default())
             && !matches!(opts.proxy, Proxy::Manual { .. } | Proxy::Pac { .. }));
     let builder = net::bind_client(builder, route, to_this_computer)?;
+    let builder = crate::tls::configure_download(
+        builder,
+        &opts.extra_roots,
+        &opts.trusted_certs,
+        tls_port.clone(),
+    );
     let inner = match opts.post {
         Some(_) => as_get.policy(),
         None => get_policy(),
@@ -2209,22 +2212,31 @@ fn client_with(
         builder
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
-    } else if route.is_any() {
-        builder.redirect(inner)
     } else {
         let route = route.clone();
         let stay_here = to_this_computer && !through_local_proxy;
+        let tls_port = tls_port.clone();
         builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            let refused = net::check_url(&route, attempt.url()).err().or_else(|| {
-                (stay_here && !net::is_this_computer(attempt.url().host_str().unwrap_or(""))).then(
-                    || net::NetError::Unbound {
-                        label: route.label().unwrap_or_default().to_owned(),
-                    },
-                )
-            });
+            let refused = (!route.is_any())
+                .then(|| {
+                    net::check_url(&route, attempt.url()).err().or_else(|| {
+                        (stay_here
+                            && !net::is_this_computer(attempt.url().host_str().unwrap_or("")))
+                        .then(|| net::NetError::Unbound {
+                            label: route.label().unwrap_or_default().to_owned(),
+                        })
+                    })
+                })
+                .flatten();
             match refused {
                 Some(e) => attempt.error(e),
-                None => inner.redirect(attempt),
+                None => {
+                    tls_port.store(
+                        attempt.url().port_or_known_default().unwrap_or(443),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    inner.redirect(attempt)
+                }
             }
         }))
     };

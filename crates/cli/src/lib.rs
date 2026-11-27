@@ -910,9 +910,13 @@ pub struct Net {
     /// Torrent settings' public tracker list (#1776), when it is on: `torrent-get` adds it to a
     /// public torrent as the app does.
     pub public_trackers: Option<PublicTrackers>,
+    /// Torrent settings' custom trackers (#1959), added to new public torrents as in the app.
+    pub custom_trackers: Vec<String>,
     /// Options → Connection's site rules and exceptions (#1778): `get` and `resume` ask a site
     /// as the app does, where the command line doesn't say otherwise.
     pub sites: SiteRules,
+    /// Pre-approved HTTPS server certificates (`(host, port, sha256)`, #1964) from Options.
+    pub trusted_certs: Vec<mdm_engine::TrustedCert>,
 }
 
 /// The app's site rules and its per-server exceptions (#1778, `mdm_ipc::siterules`).
@@ -947,11 +951,14 @@ pub enum TorrentProxy {
 #[derive(Clone, Debug, Default)]
 struct Conn {
     proxy: Proxy,
+    proxy_from_flag: bool,
     dns: mdm_engine::DnsChoice,
     route: mdm_engine::Route,
     torrent_proxy: TorrentProxy,
     public_trackers: Option<PublicTrackers>,
+    custom_trackers: Vec<String>,
     sites: SiteRules,
+    trusted_certs: Vec<mdm_engine::TrustedCert>,
 }
 
 static CONN: std::sync::RwLock<Option<Conn>> = std::sync::RwLock::new(None);
@@ -999,11 +1006,14 @@ impl Conn {
         };
         Conn {
             proxy: proxy.clone().unwrap_or_else(|| net.proxy.clone()),
+            proxy_from_flag: proxy.is_some(),
             dns: dns.cloned().unwrap_or_else(|| net.dns.clone()),
             route,
             torrent_proxy: net.torrent_proxy.clone(),
             public_trackers: net.public_trackers.clone(),
+            custom_trackers: net.custom_trackers.clone(),
             sites: net.sites.clone(),
+            trusted_certs: net.trusted_certs.clone(),
         }
     }
 
@@ -1011,6 +1021,11 @@ impl Conn {
     /// gallery-dl take the proxy, DNS and adapter from `mdm_tools::proc`.
     fn set(self) {
         mdm_tools::proc::set_proxy(self.proxy.clone());
+        mdm_tools::proc::set_site_rules(if self.proxy_from_flag {
+            Vec::new()
+        } else {
+            self.sites.rules.clone()
+        });
         mdm_tools::proc::set_dns(self.dns.clone());
         mdm_tools::proc::set_route(self.route.clone());
         *CONN.write().unwrap() = Some(self);
@@ -1035,6 +1050,7 @@ fn net_opts() -> Options {
         proxy: c.proxy,
         dns: c.dns,
         route: c.route,
+        trusted_certs: c.trusted_certs,
         ..Options::default()
     }
 }
@@ -1223,7 +1239,14 @@ async fn run(cmd: Cmd, json: bool, accounts: Option<&dyn Accounts>) -> anyhow::R
                 checksum,
                 ..opts(Options::default().max_connections)
             };
-            let opts = with_site_rules(&conn().sites, &url, connections, &mut headers, opts);
+            let opts = with_site_rules(
+                &conn().sites,
+                &url,
+                connections,
+                !conn().proxy_from_flag,
+                &mut headers,
+                opts,
+            );
             let opts = through_account(accounts, &url, direct, opts, json).await?;
             let req = Request { url, headers, dest };
             watch(Download::start(req, opts), json).await
@@ -1945,8 +1968,14 @@ async fn run(cmd: Cmd, json: bool, accounts: Option<&dyn Accounts>) -> anyhow::R
             let opts = match mdm_engine::state::ResumeState::load(&state) {
                 Ok(saved) => {
                     let sites = conn().sites;
-                    let opts =
-                        with_site_rules(&sites, &saved.url, connections, &mut headers, base_opts);
+                    let opts = with_site_rules(
+                        &sites,
+                        &saved.url,
+                        connections,
+                        !conn().proxy_from_flag,
+                        &mut headers,
+                        base_opts,
+                    );
                     through_account(accounts, &saved.url, direct, opts, json).await?
                 }
                 // Download::resume says what is wrong with it.
@@ -2254,6 +2283,7 @@ fn with_site_rules(
     sites: &SiteRules,
     url: &url::Url,
     given: Option<u32>,
+    apply_proxy: bool,
     headers: &mut HeaderMap,
     opts: Options,
 ) -> Options {
@@ -2266,6 +2296,18 @@ fn with_site_rules(
         browser_first: site.browser_like,
         ..opts
     };
+    if apply_proxy && let Some(proxy) = site.proxy.as_deref() {
+        if proxy.is_empty() {
+            opts.proxy = Proxy::None;
+        } else if let Some(u) = mdm_ipc::siterules::proxy_url(proxy) {
+            opts.proxy = Proxy::Manual {
+                url: u,
+                login: site.proxy_login,
+                http: true,
+                https: true,
+            };
+        }
+    }
     let mut agent = site.user_agent;
     for (name, value) in &site.headers {
         if name.eq_ignore_ascii_case("user-agent") {
@@ -2518,19 +2560,23 @@ async fn torrents() -> anyhow::Result<(mdm_torrent::Torrents, tempfile::TempDir)
 /// it to a torrent: from the app's cache, fetched again first (this command's connection, MDM's
 /// downloader) when it is due; never to a private torrent. Said on stderr.
 async fn with_public_list(torrent: &[u8]) -> Vec<u8> {
-    let Some(p) = conn().public_trackers else {
-        return torrent.to_vec();
+    let c = conn();
+    let public_urls = if let Some(p) = &c.public_trackers {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        };
+        let cache = mdm_torrent::public_trackers::refresh_file(&p.dir, &p.url, now, || {
+            mdm_torrent::public_trackers::download(&p.url, &p.dir, own_net())
+        })
+        .await;
+        cache.trackers(&p.url).to_vec()
+    } else {
+        Vec::new()
     };
-    let now = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    };
-    let cache = mdm_torrent::public_trackers::refresh_file(&p.dir, &p.url, now, || {
-        mdm_torrent::public_trackers::download(&p.url, &p.dir, own_net())
-    })
-    .await;
-    let (out, said) = public_list_added(torrent, cache.trackers(&p.url));
+    let combined = mdm_torrent::public_trackers::combine(&c.custom_trackers, &public_urls);
+    let (out, said) = public_list_added(torrent, &combined);
     if let Some(said) = said {
         eprintln!("{said}");
     }
@@ -2624,6 +2670,9 @@ mod tests {
                     ("X-Token".into(), "rule".into()),
                     ("Referer".into(), "https://rule.example.test/".into()),
                 ],
+                proxy: Some("socks5://10.0.0.1:1080".into()),
+                proxy_user: "u".into(),
+                proxy_pass: "p".into(),
             }],
             exceptions: vec![("*.example.test".into(), 2)],
         };
@@ -2636,27 +2685,37 @@ mod tests {
             std::io::empty(),
         )
         .unwrap();
-        let got = with_site_rules(&sites, &url, None, &mut headers, opts(8));
+        let got = with_site_rules(&sites, &url, None, true, &mut headers, opts(8));
         assert_eq!(got.max_connections, 2);
         assert!(got.browser_first);
         assert_eq!(got.user_agent, "Rule/1");
         assert_eq!(got.agent_fallback, None);
         assert_eq!(headers.get("x-token").unwrap(), "rule");
         assert_eq!(
+            got.proxy,
+            Proxy::Manual {
+                url: "socks5://10.0.0.1:1080".into(),
+                login: Some(("u".into(), "p".into())),
+                http: true,
+                https: true,
+            }
+        );
+        assert_eq!(
             headers.get("referer").unwrap(),
             "https://given.example.test/"
         );
-        // Given on the command line: its own.
+        // Given on the command line: its own proxy and connections stay.
         let mut headers =
             build_headers_with(&[], None, Some("Mine/1".into()), None, std::io::empty()).unwrap();
-        let got = with_site_rules(&sites, &url, Some(16), &mut headers, opts(8));
+        let got = with_site_rules(&sites, &url, Some(16), false, &mut headers, opts(8));
         assert_eq!(got.max_connections, 16);
         assert_eq!(headers.get("user-agent").unwrap(), "Mine/1");
         assert_ne!(got.user_agent, "Rule/1");
+        assert_eq!(got.proxy, Proxy::None);
         // Another site: nothing of the rule's.
         let mut headers = HeaderMap::new();
         let other: url::Url = "https://example.org/f.bin".parse().unwrap();
-        let got = with_site_rules(&sites, &other, None, &mut headers, opts(8));
+        let got = with_site_rules(&sites, &other, None, true, &mut headers, opts(8));
         assert_eq!(got.max_connections, 8);
         assert!(!got.browser_first);
         assert!(headers.is_empty());
@@ -2710,7 +2769,33 @@ mod tests {
         assert!(said.unwrap().contains("private"));
         // No list yet: as it was, nothing said.
         assert_eq!(public_list_added(&public, &[]), (public.clone(), None));
-        assert_eq!(public_list_added(&private, &[]), (private, None));
+        assert_eq!(public_list_added(&private, &[]), (private.clone(), None));
+
+        // #1959: custom trackers combine with public ones, deduplicate, and skip private torrents.
+        let custom = vec![
+            "udp://custom.example.org:6969/announce".to_owned(),
+            "udp://tracker.opentrackr.org:1337/announce".to_owned(),
+        ];
+        let combined = mdm_torrent::public_trackers::combine(&custom, &list);
+        assert_eq!(
+            combined,
+            [
+                "udp://custom.example.org:6969/announce",
+                "udp://tracker.opentrackr.org:1337/announce",
+                "http://127.0.0.1:6969/announce"
+            ]
+        );
+        let (out_custom, _) = public_list_added(&public, &combined);
+        assert_eq!(
+            mdm_torrent::trackers::listed(&out_custom),
+            [
+                "http://own.example/announce",
+                "udp://custom.example.org:6969/announce",
+                "udp://tracker.opentrackr.org:1337/announce"
+            ]
+        );
+        let (priv_out, _) = public_list_added(&private, &combined);
+        assert_eq!(priv_out, private);
     }
 
     /// #1556: a command goes through the app's network settings, its own switches over them.
@@ -2722,7 +2807,9 @@ mod tests {
             adapter: String::new(),
             torrent_proxy: TorrentProxy::Through("socks5://127.0.0.1:1080".into()),
             public_trackers: None,
+            custom_trackers: Vec::new(),
             sites: SiteRules::default(),
+            trusted_certs: Vec::new(),
         };
         let cmd = |args: &[&str]| {
             Cli::try_parse_from(std::iter::once(NAME).chain(args.iter().copied()))

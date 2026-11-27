@@ -467,7 +467,7 @@
         return name === "youtube.com" && !/^\/(?:watch|embed\/|shorts\/|live\/|v\/)/.test(url.pathname);
       }
       const site = SITES.find((s) => s.hosts.test(name));
-      if (site) return !(site.embed && site.embed(url)) && !site.own(url) && !(site.opened && site.opened(url));
+      if (site) return Boolean(site.compact) || (!(site.embed && site.embed(url)) && !site.own(url) && !(site.opened && site.opened(url)));
       return FEED_PATH.test(url.pathname) && document.querySelectorAll("video").length > 1;
     } catch {
       return false;
@@ -764,7 +764,10 @@
       // #1092: a post's slide in the feed carries its id (data-e2e-vid, the aweme id), which
       // yt-dlp's Douyin extractor reads as /video/<id>; a profile's, a search's or a collection's
       // page names the video it opened over itself (?modal_id=<id>).
+      // #1970: Douyin overlays interaction controls over every player (watch and modal views too),
+      // so Automatic mode keeps the compact button there instead of the wide bar.
       hosts: /^douyin\.com$/,
+      compact: true,
       read(node) {
         const sure = new Map();
         const id = node.getAttribute?.("data-e2e-vid");
@@ -998,7 +1001,7 @@
   function compactFor(mode, videoWidth, videoHeight, fullWidth, inset, feed) {
     if (mode === "compact" || !fitsWords(videoWidth, fullWidth, inset)) return true;
     if (mode === "full") return false;
-    return Boolean(feed) || videoWidth < 640 || videoHeight < 300;
+    return Boolean(feed) || videoWidth < 640 || videoHeight < 300 || videoWidth < videoHeight;
   }
 
   // How much of it shows (#1735's feedback): "full", "faint" (there to find, over less of the
@@ -1038,6 +1041,43 @@
   }
 
   // ---- the menu's filters (#1735): plain functions, run as they are by tools/extension/test.mjs.
+  // Sound language tracks when a video has dubbed/multi-language sound (#1961); empty for single-language videos.
+  function audioTrackOptions(look) {
+    if (!look || typeof look !== "object") return [];
+    if (Array.isArray(look.audio_tracks) && look.audio_tracks.length > 1) {
+      return look.audio_tracks
+        .filter((tr) => tr && typeof tr.code === "string" && tr.code.trim())
+        .map((tr) => ({
+          code: tr.code.trim(),
+          name: typeof tr.name === "string" && tr.name.trim() ? tr.name.trim() : tr.code.trim(),
+          original: tr.original === true,
+        }));
+    }
+    const list = Array.isArray(look.choices) ? look.choices : [];
+    const seen = [];
+    for (const c of list) {
+      if (!c || typeof c !== "object" || typeof c.audio_lang !== "string" || !c.audio_lang.trim()) continue;
+      const code = c.audio_lang.trim();
+      if (!seen.some((x) => x.code === code)) {
+        seen.push({
+          code,
+          name: typeof c.audio_lang_name === "string" && c.audio_lang_name.trim() ? c.audio_lang_name.trim() : code,
+          original: c.audio_original === true,
+        });
+      }
+    }
+    return seen.length > 1 ? seen : [];
+  }
+  function choiceLanguageText(c, tracks, activeLang, t) {
+    const list = Array.isArray(tracks) ? tracks : [];
+    const hit = list.length > 1 ? list.find((tr) => tr.code === activeLang) : null;
+    if (hit) return hit.original ? `${hit.name} (${t("video_original")})` : hit.name;
+    if (c && typeof c.audio_lang === "string" && c.audio_lang.trim()) {
+      const name = (typeof c.audio_lang_name === "string" && c.audio_lang_name.trim()) || c.audio_lang.trim();
+      return c.audio_original === true ? `${name} (${t("video_original")})` : name;
+    }
+    return "";
+  }
   // A filter is { kind: "all" | "video" | "audio", type: a file type ("MP4", "" for any), codec: a
   // picture's codec ("AV1", "" for any) }, kept per site.
   function cleanFilter(f) {
@@ -1154,7 +1194,7 @@
         const kept = changes.positions.newValue && changes.positions.newValue[host];
         place = kept ? snap(kept) : HOME;
         chosen = Boolean(kept);
-        auto = { v: null, at: null, t: 0 };
+        auto = { v: null, at: null, first: 0, t: 0 };
         pinned = null;
         if (video) position();
       }
@@ -1172,10 +1212,14 @@
   let chosen = false; // the user put it where it is (dragged it, on this site): theirs, never moved for a page's control
   // The menu's filter on this site (#1735; cleanFilter's).
   let filter = cleanFilter(null);
+  // Dubbed/multi-language video sound selection (#1961).
+  let menuAudioLang = "";
+  let menuAudioToken = "";
   // When the pointer was last over the video (fadeState).
   let lastOver = 0;
-  let auto = { v: null, at: null, t: 0 }; // the spot found for this video, kept for a moment
+  let auto = { v: null, at: null, first: 0, t: 0 }; // the spot found for this video, kept once settled
   const AUTO_MS = 400;
+  const SETTLE_MS = 1200;
   // Where it is on the screen, while the pointer is on it (#560): { v, left, top, w, end }.
   let pinned = null;
   let video = null; // the video it is over
@@ -1994,7 +2038,7 @@ button:focus-visible { outline: none; }
     if (menuOpen && auto.v === video && auto.at) return auto.at;
     const now = Date.now();
     const same = auto.v === video;
-    if (same && now - auto.t < AUTO_MS) return auto.at;
+    if (same && (now - auto.t < AUTO_MS || now - auto.first > SETTLE_MS)) return auto.at;
     const order = [place, ...CORNERS];
     const from = same ? Math.max(0, order.indexOf(auto.at)) : 0;
     let at = same ? auto.at : place;
@@ -2006,7 +2050,7 @@ button:focus-visible { outline: none; }
         break;
       }
     }
-    auto = { v: video, at, t: now };
+    auto = { v: video, at, first: same ? auto.first : now, t: now };
     return at;
   }
 
@@ -2478,7 +2522,14 @@ button:focus-visible { outline: none; }
   async function pick(j, l, i) {
     if (!l.token || l.picked || !(i >= 0 && i < Math.min(l.choices.length, 100))) return useWindow(playedJob(j, l));
     l.picked = true;
-    const s = replyState(await send({ type: "video-pick", token: l.token, choice: i }));
+    const tracks = audioTrackOptions(l);
+    const chosen = l.choices[i];
+    const audioLang =
+      tracks.length > 1 ? menuAudioLang || (chosen && chosen.audio_lang) || "" : "";
+    const msg = audioLang
+      ? { type: "video-pick", token: l.token, choice: i, audioLang }
+      : { type: "video-pick", token: l.token, choice: i };
+    const s = replyState(await send(msg));
     if (!s) return endStatus(true);
     // Downloading, queued, or handed to the app ("sent"): green, with "Show". Anything else (the
     // look-up forgotten, another window's, an older app): the window.
@@ -2587,14 +2638,22 @@ button:focus-visible { outline: none; }
       }
     } else if (look && look.state === "ready" && Array.isArray(look.choices) && look.choices.length) {
       const choices = look.choices.slice(0, 100);
+      const tracks = audioTrackOptions(look);
+      if ((look.token || "") !== menuAudioToken || (tracks.length > 1 && !tracks.some((tr) => tr.code === menuAudioLang))) {
+        menuAudioToken = look.token || "";
+        menuAudioLang = tracks.length > 1 ? String((best && best.audio_lang) || tracks[0].code) : "";
+      } else if (tracks.length <= 1) {
+        menuAudioToken = look.token || "";
+        menuAudioLang = "";
+      }
       // The site's filter (#1735): its chips, and only the qualities it keeps; "Download best" the
       // best of those.
       const kept = filterChoices(choices, filter);
-      fillFilters(kept);
+      fillFilters(kept, tracks, menuAudioLang);
       const keep = new Set(kept.keep);
       const top = bestOf({ state: "ready", choices: kept.keep.map((i) => choices[i]) }) || best;
       const groups = groupChoices(choices, 100);
-      rows.append(topRow(top, { choice: choices.indexOf(top) }));
+      rows.append(topRow(top, { choice: choices.indexOf(top), langText: choiceLanguageText(top, tracks, menuAudioLang, t) }));
       let n = 0;
       for (const [kind, words] of [["video", "video_tab_video"], ["audio", "video_tab_audio"]]) {
         const shown = groups[kind].filter((i) => keep.has(i));
@@ -2604,7 +2663,9 @@ button:focus-visible { outline: none; }
         cap.dataset.kind = kind;
         cap.textContent = t(words);
         rows.append(cap);
-        for (const i of shown) rows.append(row(choices[i], i, (n += 1), choices[i] === top));
+        for (const i of shown) {
+          rows.append(row(choices[i], i, (n += 1), choices[i] === top, choiceLanguageText(choices[i], tracks, menuAudioLang, t)));
+        }
       }
       tell(noticeOf(look));
     } else if (look) {
@@ -2619,8 +2680,8 @@ button:focus-visible { outline: none; }
   // The filters' chips (#1735) for what filterChoices made of this video's qualities (`f`): what it
   // lists (when it has both kinds), its file types and its codecs (where they differ), each row
   // one part of the site's filter. Words as text only.
-  function fillFilters(f) {
-    const group = (dim, label, values, named) => {
+  function fillFilters(f, tracks = [], activeLang = "") {
+    const group = (dim, label, values, named, isLang = false) => {
       if (!values.length) return null;
       const g = document.createElement("div");
       g.className = "fg";
@@ -2632,8 +2693,9 @@ button:focus-visible { outline: none; }
         b.type = "button";
         b.className = "fc";
         b.setAttribute("role", "menuitemradio");
-        b.setAttribute("aria-checked", String(f[dim] === value));
-        b.dataset.filter = dim;
+        b.setAttribute("aria-checked", String((isLang ? activeLang : f[dim]) === value));
+        if (isLang) b.dataset.lang = value;
+        else b.dataset.filter = dim;
         b.dataset.value = value;
         b.textContent = words;
         g.append(b);
@@ -2642,13 +2704,25 @@ button:focus-visible { outline: none; }
     };
     const any = (list) => (list.length ? [["", t("video_filter_all")], ...list.map((x) => [x, x])] : []);
     const words = { all: "video_filter_all", video: "video_tab_video", audio: "video_filter_audio" };
+    const langValues =
+      Array.isArray(tracks) && tracks.length > 1
+        ? tracks.map((tr) => [tr.code, tr.original ? `${tr.name} (${t("video_original")})` : tr.name])
+        : [];
     const made = [
       group("kind", t("video_filter_kind"), f.kinds.map((k) => [k, t(words[k])]), false),
       group("type", t("video_filter_type"), any(f.types), true),
       group("codec", t("video_filter_codec"), any(f.codecs), true),
+      group("lang", t("video_tab_audio"), langValues, true, true),
     ].filter(Boolean);
     filters.replaceChildren(...made);
     filters.hidden = !made.length;
+  }
+
+  function setAudioLang(code) {
+    menuAudioLang = String(code || "");
+    fillMenu();
+    const same = [...filters.querySelectorAll(".fc")].find((b) => b.dataset.lang === menuAudioLang);
+    focusItem(same || rows.querySelector("button.sel") || menuItems()[0]);
   }
 
   // A filter's chip chosen: kept for the site (forgotten when it lists everything), the list
@@ -2717,7 +2791,7 @@ button:focus-visible { outline: none; }
 
   // The first line: what one click downloads ("Download best · 1080p MP4 · AV1 · 412 MB"),
   // chosen as the list opens.
-  function topRow(c, { choice, file }) {
+  function topRow(c, { choice, file, langText }) {
     const b = document.createElement("button");
     b.type = "button";
     b.setAttribute("role", "menuitem");
@@ -2728,8 +2802,10 @@ button:focus-visible { outline: none; }
     mi.append(arrowIcon.cloneNode(true));
     // The name, type and codec (its frame rate is on its line below, #1465); all its words in its
     // tip, as a long language's "Download best" leaves little room.
-    const what = c ? qualityWords(c, t, true) : "";
-    if (c) b.title = qualityWords(c, t);
+    const baseWhat = c ? qualityWords(c, t, true) : "";
+    const what = [baseWhat, langText].filter(Boolean).join(" · ");
+    const tipWhat = [c ? qualityWords(c, t) : "", langText].filter(Boolean).join(" · ");
+    if (tipWhat) b.title = tipWhat;
     b.append(mi, span("lead", t("video_download_best")), span("f", what), span("z", c ? choiceSize(c, lang) : ""));
     return b;
   }
@@ -2737,13 +2813,14 @@ button:focus-visible { outline: none; }
 
   // A quality's line: its number, its name, its type and frame rate (the best marked), its size;
   // all as text.
-  function row(c, choice, n, best) {
+  function row(c, choice, n, best, langText = "") {
     const b = document.createElement("button");
     b.type = "button";
     b.setAttribute("role", "menuitem");
     b.dataset.choice = String(choice);
     const { q, f } = lineWords(c, t);
-    const fs = span("f", f);
+    const fullMeta = [f, langText].filter(Boolean).join(" · ");
+    const fs = span("f", fullMeta);
     if (best) fs.append(span("best", t("video_best")));
     if (c && c.compatible === true) b.title = String(c.label ?? "").slice(0, 200);
     b.append(span("n", String(n)), span("q", q), fs, span("z", rowText(c, lang).size));
@@ -2791,6 +2868,7 @@ button:focus-visible { outline: none; }
   function runItem(b) {
     if (!b) return;
     if (b.dataset.filter !== undefined) return setFilter(b.dataset.filter, b.dataset.value || "");
+    if (b.dataset.lang !== undefined) return setAudioLang(b.dataset.lang);
     if (b.dataset.choice !== undefined) return download({ choice: Number(b.dataset.choice) });
     if (b.dataset.row !== undefined) return download();
     run(b.dataset.act);
@@ -2810,7 +2888,7 @@ button:focus-visible { outline: none; }
     if (act === "home") {
       place = HOME;
       chosen = false;
-      auto = { v: null, at: null, t: 0 };
+      auto = { v: null, at: null, first: 0, t: 0 };
       pinned = null;
       remember("positions", null);
       lastMove = Date.now();

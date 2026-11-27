@@ -140,6 +140,13 @@ pub struct VideoDialog {
     /// Split into chapters has a row of its own under Embed chapters (its caption doesn't fit
     /// beside it in this language): measured as the row is drawn.
     split_wraps: bool,
+    /// Embed the site's video thumbnail into audio-only downloads via ffmpeg (#1962).
+    audio_cover: bool,
+    /// Sound language tracks offered by the looked-up video when several dubs exist (#1961).
+    audio_tracks: Vec<mdm_tools::resolve::AudioTrack>,
+    audio_pick: usize,
+    /// Options → preferred sound language (`settings.video_audio_lang`, #1961).
+    audio_lang_pref: String,
     /// The last video's choice (settings.video_subs), applied to each video looked up.
     pref: Subs,
     /// The clipboard's page address, read off the window's thread (#661).
@@ -169,6 +176,12 @@ const BUTTONS_Y: f32 = 389.0 + PART_ROWS;
 /// The row Split into chapters takes under Embed chapters when the two captions don't fit
 /// side by side in the interface's language: the window grows by it.
 const SPLIT_ROW: f32 = 19.0;
+
+/// The row Embed cover takes under chapters when an audio-only quality is chosen (#1962).
+const COVER_ROW: f32 = 19.0;
+
+/// The row Sound language takes under Subtitles when a dubbed video offers several (#1961).
+const SOUND_ROW: f32 = 31.0;
 
 /// What is installed in the tools folder: (folder, yt-dlp, ffmpeg).
 type Tools = (
@@ -240,6 +253,10 @@ impl VideoDialog {
             chapters: true,
             split_chapters: false,
             split_wraps: false,
+            audio_cover: true,
+            audio_tracks: Vec::new(),
+            audio_pick: 0,
+            audio_lang_pref: String::new(),
             pref: Subs::default(),
             clip: Default::default(),
             part_on: false,
@@ -260,6 +277,18 @@ impl VideoDialog {
     /// Split into chapters ticked or not (settings.video_split_chapters).
     pub fn with_split_chapters(mut self, on: bool) -> Self {
         self.split_chapters = on;
+        self
+    }
+
+    /// Embed cover into audio-only downloads ticked or not (settings.video_audio_cover, #1962).
+    pub fn with_audio_cover(mut self, on: bool) -> Self {
+        self.audio_cover = on;
+        self
+    }
+
+    /// Preferred sound language for dubbed/multi-language videos (settings.video_audio_lang, #1961).
+    pub fn with_audio_lang(mut self, lang: String) -> Self {
+        self.audio_lang_pref = lang;
         self
     }
 
@@ -317,7 +346,16 @@ impl VideoDialog {
             v.title = title.to_owned();
         }
         let merge = self.tools.get_or_insert_with(tools).2.is_some();
-        let choices = mdm_tools::resolve::choices(&v, merge);
+        self.audio_tracks = mdm_tools::resolve::audio_tracks(&v);
+        self.audio_pick =
+            mdm_tools::resolve::pick_audio_track(&self.audio_tracks, &self.audio_lang_pref)
+                .and_then(|t| self.audio_tracks.iter().position(|x| x.code == t.code))
+                .unwrap_or(0);
+        let active_lang = self
+            .audio_tracks
+            .get(self.audio_pick)
+            .map(|t| t.code.as_str());
+        let choices = mdm_tools::resolve::choices_with_audio(&v, merge, active_lang);
         // The best, as `video-get` takes it by default (#1240).
         self.chosen = mdm_tools::resolve::pick(&choices, None).map_or(0, |p| p.index);
         self.rows = Default::default();
@@ -515,7 +553,7 @@ impl VideoDialog {
             self.confirmed = Some(now);
             ctx.request_repaint();
         }
-        let height = 422.0 + PART_ROWS + self.split_row();
+        let height = 422.0 + PART_ROWS + self.sound_row() + self.split_row() + self.cover_row();
         let out = window(
             ctx,
             "video-page",
@@ -980,7 +1018,10 @@ impl VideoDialog {
                 .video
                 .as_ref()
                 .and_then(|(_, c)| c.get(self.chosen))
-                .is_some_and(|c| c.selector == mdm_tools::resolve::FLAC)
+                .is_some_and(|c| {
+                    mdm_tools::resolve::audio_conversion(&c.selector)
+                        .is_some_and(|a| a.format == "flac")
+                })
         {
             // The honest word on FLAC (#70): the site's sound is compressed with losses already.
             winui::fit(
@@ -1072,7 +1113,7 @@ impl VideoDialog {
         // The labels before the boxes: a column as wide as the longest of them in this
         // language (German's "Speichern unter" is past the English 59 px), up to 150 px, the
         // boxes after it; longer still, a label is cut and shown whole on hover.
-        let labels = [
+        let mut labels = vec![
             crate::i18n::t("Save to"),
             if self.list.is_some() {
                 // i18n: label before the quality chosen for all of a playlist's videos
@@ -1085,6 +1126,10 @@ impl VideoDialog {
             // i18n: label in Download video before the choice to download only a part of the video or sound (from one time to another)
             crate::i18n::t("Part"),
         ];
+        if !self.audio_tracks.is_empty() && self.list.is_none() {
+            // i18n: label before the list of sound languages when a video has dubbed tracks
+            labels.push(crate::i18n::t("Sound"));
+        }
         let widest = labels
             .iter()
             .map(|l| winui::text_width(&p, l))
@@ -1147,14 +1192,19 @@ impl VideoDialog {
                 winui::TEXT_DISABLED()
             };
             label(ui, 328.0, labels[2], shade);
+            if self.sound_row_ui(ui, o, bx, ffmpeg.is_some()) {
+                label(ui, 359.0, labels[4], winui::TEXT());
+            }
         }
+        let sy = self.sound_row();
         let part_shade = if self.part_row(ui, o, bx, ffmpeg.is_some()) {
             winui::TEXT()
         } else {
             winui::TEXT_DISABLED()
         };
-        label(ui, 359.0, labels[3], part_shade);
+        label(ui, 359.0 + sy, labels[3], part_shade);
         self.chapters_row(ui, o, bx, ffmpeg.is_some());
+        self.cover_row_ui(ui, o, bx, ffmpeg.is_some());
 
         // The choices belong to the address looked up: an edited address is looked up first
         // (it downloaded the new page with the old one's format and name).
@@ -1168,8 +1218,8 @@ impl VideoDialog {
                     && !self.name.trim().is_empty()
             }
         };
-        // Under Embed chapters, and under Split into chapters when it has a row of its own.
-        let buttons_y = BUTTONS_Y + self.split_row();
+        // Under Embed chapters (and Sound / Split into chapters / Embed cover when shown).
+        let buttons_y = BUTTONS_Y + sy + self.split_row() + self.cover_row();
         // A part whose times can't be (#1662): said on Download Now.
         let part_problem = self.part().err();
         let ready = chosen && !busy && !stale && part_problem.is_none();
@@ -1289,9 +1339,10 @@ impl VideoDialog {
         let part = self.part_on && self.list.is_none();
         let can = ffmpeg && !converts && !part;
         let mut on = self.chapters && can;
+        let sy = self.sound_row();
         let resp = winui::checkbox_until(
             ui,
-            pos2(o.x + bx, o.y + 350.0 + PART_ROWS),
+            pos2(o.x + bx, o.y + 350.0 + PART_ROWS + sy),
             &mut on,
             // i18n: checkbox in Download video: the chapters a video's page lists (YouTube's, for one) go into the video file, where players show them and skip between them
             "Embed chapters",
@@ -1332,9 +1383,9 @@ impl VideoDialog {
         let needs = 16.0 + winui::text_width(&p, crate::i18n::t(SPLIT)) + 5.0;
         self.split_wraps = beside + needs > o.x + 489.0;
         let at = if self.split_wraps {
-            pos2(o.x + bx, o.y + 350.0 + PART_ROWS + SPLIT_ROW)
+            pos2(o.x + bx, o.y + 350.0 + PART_ROWS + sy + SPLIT_ROW)
         } else {
-            pos2(beside, o.y + 350.0 + PART_ROWS)
+            pos2(beside, o.y + 350.0 + PART_ROWS + sy)
         };
         let split_resp =
             winui::checkbox_until(ui, at, &mut split_on, SPLIT, can_split, Some(o.x + 489.0));
@@ -1358,8 +1409,120 @@ impl VideoDialog {
     /// How much lower the window's buttons are, and how much taller the window, for the Split
     /// into chapters row: [`SPLIT_ROW`] when it has a row of its own ([`VideoDialog::split_wraps`]
     /// as last drawn; a new window is hidden until its second frame, so it opens at its size).
+    fn sound_row(&self) -> f32 {
+        if self.list.is_none() && !self.audio_tracks.is_empty() {
+            SOUND_ROW
+        } else {
+            0.0
+        }
+    }
+
+    /// Sound language selector (#1961), shown only for multi-language/dubbed videos.
+    fn sound_row_ui(&mut self, ui: &mut Ui, o: Pos2, bx: f32, ffmpeg: bool) -> bool {
+        if self.list.is_some() || self.audio_tracks.is_empty() {
+            return false;
+        }
+        let labels: Vec<String> = self
+            .audio_tracks
+            .iter()
+            .map(|t| {
+                if t.original {
+                    // i18n: suffix on the original audio track in the Sound language list
+                    format!("{} ({})", t.name, crate::i18n::t("original"))
+                } else {
+                    t.name.clone()
+                }
+            })
+            .collect();
+        let shown: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let pick = self.audio_pick.min(shown.len().saturating_sub(1));
+        if let Some(i) = winui::combo_light(
+            ui,
+            r(o, bx, 346.0, 200.0, 21.0),
+            &shown,
+            pick,
+            true,
+            "video-audio-lang",
+        ) {
+            self.set_audio_pick(i, ffmpeg);
+        }
+        true
+    }
+
+    fn set_audio_pick(&mut self, idx: usize, ffmpeg: bool) {
+        let Some(track) = self.audio_tracks.get(idx).cloned() else {
+            return;
+        };
+        self.audio_pick = idx;
+        if let Some((v, choices)) = self.video.take() {
+            let prev_label = choices.get(self.chosen).map(|c| c.label.clone());
+            let new_choices = mdm_tools::resolve::choices_with_audio(&v, ffmpeg, Some(&track.code));
+            self.chosen = prev_label
+                .as_deref()
+                .and_then(|l| new_choices.iter().position(|c| c.label == l))
+                .unwrap_or_else(|| {
+                    mdm_tools::resolve::pick(&new_choices, None).map_or(0, |p| p.index)
+                });
+            self.video = Some((v, new_choices));
+            self.name_from_choice();
+            self.follow_sound();
+        }
+    }
+
     fn split_row(&self) -> f32 {
         if self.split_wraps { SPLIT_ROW } else { 0.0 }
+    }
+
+    fn cover_row(&self) -> f32 {
+        if self.sound_only() == Some(true) {
+            COVER_ROW
+        } else {
+            0.0
+        }
+    }
+
+    fn cover_supported(&self) -> bool {
+        if let Some(list) = &self.list {
+            return list.supports_cover();
+        }
+        self.video
+            .as_ref()
+            .and_then(|(_, c)| c.get(self.chosen))
+            .is_some_and(|c| {
+                mdm_tools::resolve::is_audio(c) && mdm_tools::resolve::supports_cover(&c.ext)
+            })
+    }
+
+    /// Embed cover (#1962), under chapters when an audio-only format is selected.
+    fn cover_row_ui(&mut self, ui: &mut Ui, o: Pos2, bx: f32, ffmpeg: bool) {
+        if self.sound_only() != Some(true) {
+            return;
+        }
+        let supported = self.cover_supported();
+        let can = ffmpeg && supported;
+        let mut on = self.audio_cover && can;
+        let resp = winui::checkbox_until(
+            ui,
+            pos2(
+                o.x + bx,
+                o.y + 350.0 + PART_ROWS + self.sound_row() + self.split_row(),
+            ),
+            &mut on,
+            // i18n: checkbox in Download video (for audio-only downloads): embed the video's cover thumbnail into MP3, M4A, FLAC or Opus files
+            "Embed cover",
+            can,
+            Some(o.x + 489.0),
+        );
+        let resp = winui::why_disabled(resp, !ffmpeg, "This needs ffmpeg");
+        winui::why_disabled(
+            resp,
+            ffmpeg && !supported,
+            // i18n: why "Embed cover" is greyed in Download video: WEBM audio files cannot hold an embedded cover image
+            "WEBM files are saved without a cover",
+        );
+        if can {
+            self.audio_cover = on;
+        }
     }
 
     /// Part (#1662), under Subtitles: only from one time to another of the video or the sound.
@@ -1379,9 +1542,10 @@ impl VideoDialog {
         // i18n: checkbox in Download video: download only a part of the video or sound; the From and To boxes follow it
         const ONLY: &str = crate::i18n::mark("Only a part");
         let mut on = self.part_on && can;
+        let sy = self.sound_row();
         let tick = winui::checkbox_until(
             ui,
-            pos2(o.x + bx, o.y + 350.0),
+            pos2(o.x + bx, o.y + 350.0 + sy),
             &mut on,
             ONLY,
             can,
@@ -1426,10 +1590,10 @@ impl VideoDialog {
             template,
             &[winui::SentenceLine {
                 lead: winui::Lead::Left(after),
-                lead_baseline: o.y + 359.0,
-                boxes: pos2(after, o.y + 346.0),
+                lead_baseline: o.y + 359.0 + sy,
+                boxes: pos2(after, o.y + 346.0 + sy),
                 gap: 5.0,
-                baseline: o.y + 359.0,
+                baseline: o.y + 359.0 + sy,
             }],
             &[
                 ("from", egui::vec2(64.0, 21.0)),
@@ -1484,7 +1648,7 @@ impl VideoDialog {
                 ui,
                 &p,
                 ends + 10.0,
-                o.y + 359.0,
+                o.y + 359.0 + sy,
                 &crate::i18n::fmt(
                     // i18n: in Download video beside the part's From and To: the part's size, estimated from the whole video's; {size} is "12.3 MB"
                     crate::i18n::t("about {size}"),
@@ -1504,7 +1668,7 @@ impl VideoDialog {
         let exact_x = winui::checkbox_caption_end(&p, x, QUICK) + 16.0;
         let quick = winui::radio_light_until(
             ui,
-            pos2(x, o.y + 376.0),
+            pos2(x, o.y + 376.0 + sy),
             !self.part_exact,
             QUICK,
             active,
@@ -1519,7 +1683,7 @@ impl VideoDialog {
         }
         let exact = winui::radio_light_until(
             ui,
-            pos2(exact_x, o.y + 376.0),
+            pos2(exact_x, o.y + 376.0 + sy),
             self.part_exact,
             EXACT,
             active,
@@ -1548,6 +1712,11 @@ impl VideoDialog {
     /// Split into chapters' tick, for the settings (`video_split_chapters`).
     pub fn split_chapters(&self) -> bool {
         self.split_chapters
+    }
+
+    /// Embed cover's tick, for the settings (`video_audio_cover`, #1962).
+    pub fn audio_cover(&self) -> bool {
+        self.audio_cover
     }
 
     /// Subtitles (#68): a language the video has, from the uploader or the site's automatic
@@ -2908,5 +3077,69 @@ mod tests {
         assert_eq!(d.chosen, 1);
         assert_eq!(choices[1].label, "Most compatible (H.264 + AAC) · 1080p");
         assert!(choices[1].selector.starts_with("299+140/"));
+    }
+
+    /// #1962: video selections keep height and cover_row unchanged; audio selections expose the
+    /// cover row and respect support per container (MP3/M4A/Opus/FLAC vs WEBM) and memory across
+    /// dialogs.
+    #[test]
+    fn audio_cover_is_remembered_and_video_unchanged() {
+        let mut d = VideoDialog::blank(PathBuf::from(".")).with_audio_cover(false);
+        assert!(!d.audio_cover());
+        d = VideoDialog::blank(PathBuf::from(".")).with_audio_cover(true);
+        assert!(d.audio_cover());
+        let ffmpeg = mdm_tools::Installed {
+            version: "test".into(),
+            exe: PathBuf::from("ffmpeg"),
+        };
+        d.tools = Some((None, None, Some(ffmpeg)));
+        d.show_sample();
+        // Choice 0 is 2160p video: cover_row is 0 (video downloads unchanged).
+        assert_eq!(d.cover_row(), 0.0);
+        // Pick an audio-only format (MP3/M4A vs WEBM): cover_row appears.
+        let (_, choices) = d.video.as_ref().unwrap();
+        let mp3 = choices
+            .iter()
+            .position(|c| c.ext == "mp3")
+            .expect("MP3 choice");
+        let webm = choices
+            .iter()
+            .position(|c| mdm_tools::resolve::is_audio(c) && c.ext == "webm")
+            .expect("WEBM audio choice");
+        d.chosen = mp3;
+        assert_eq!(d.cover_row(), COVER_ROW);
+        assert!(d.cover_supported());
+        d.chosen = webm;
+        assert_eq!(d.cover_row(), COVER_ROW);
+        assert!(!d.cover_supported());
+    }
+
+    #[test]
+    fn dubbed_video_language_picker_and_single_language_unchanged() {
+        let mut d = VideoDialog::blank(PathBuf::from(".")).with_audio_lang("es".into());
+        let ffmpeg = mdm_tools::Installed {
+            version: "test".into(),
+            exe: PathBuf::from("ffmpeg"),
+        };
+        d.tools = Some((None, None, Some(ffmpeg)));
+        d.show_sample();
+        assert_eq!(d.sound_row(), 0.0, "single-language video keeps height");
+
+        const DUBBED: &str = r#"{"title": "Dubbed Talk", "duration": 60, "language": "en", "formats": [
+            {"format_id": "140-en", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "en", "language_preference": 10, "format_note": "English (Original)", "filesize": 900},
+            {"format_id": "140-es", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "es", "language_preference": -2, "format_note": "Spanish", "filesize": 950},
+            {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1", "acodec": "none", "filesize": 8000}]}"#;
+        let v = mdm_tools::resolve::parse(DUBBED.as_bytes()).unwrap();
+        d.set_video(v.clone());
+        assert_eq!(d.sound_row(), SOUND_ROW);
+        assert_eq!(d.audio_tracks[d.audio_pick].code, "es");
+        let (_, choices) = d.video.as_ref().unwrap();
+        assert!(choices[0].selector.starts_with("137+140-es/"));
+
+        // Switch back to original track interactively
+        let orig_idx = d.audio_tracks.iter().position(|t| t.original).unwrap();
+        d.set_audio_pick(orig_idx, true);
+        let (_, choices) = d.video.as_ref().unwrap();
+        assert!(choices[0].selector.starts_with("137+140-en/"));
     }
 }

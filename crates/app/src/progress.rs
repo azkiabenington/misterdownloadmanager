@@ -321,6 +321,9 @@ pub struct Progress {
     pub tray: bool,
     /// Options → General → "Minimize to the notification area": Minimize hides it there too.
     pub minimize_to_tray: bool,
+    /// Open minimized on the taskbar without taking focus (#1966), kept until first restored.
+    pub(crate) start_minimized: bool,
+    start_minimized_seen: bool,
     /// MDM's main window is shown (set by the app each frame): the glide's frames draw it too.
     pub main_shown: bool,
     /// The speed limit holding the download back (set by the app each frame, #1191): its
@@ -416,6 +419,8 @@ impl Progress {
             hidden: false,
             tray: false,
             minimize_to_tray: false,
+            start_minimized: false,
+            start_minimized_seen: false,
             main_shown: true,
             limit: None,
             hang_up: false,
@@ -436,6 +441,29 @@ impl Progress {
             live_stream: false,
             endless: false,
         }
+    }
+
+    /// Start minimized on the taskbar without taking focus (#1966).
+    pub fn minimized(mut self, minimized: bool) -> Self {
+        self.start_minimized = minimized;
+        self.start_minimized_seen = false;
+        self
+    }
+
+    /// Track whether a window that opened minimized may now hide to tray on minimize.
+    fn should_hide_on_minimize(&mut self, minimize_hides: bool, minimized: Option<bool>) -> bool {
+        if self.start_minimized {
+            match minimized {
+                Some(true) => self.start_minimized_seen = true,
+                Some(false) if self.start_minimized_seen => {
+                    self.start_minimized = false;
+                    self.start_minimized_seen = false;
+                }
+                _ => {}
+            }
+            return false;
+        }
+        minimize_hides && minimized == Some(true)
     }
 
     /// Updated by the clock too, while the main window is minimized and draws no UI.
@@ -609,8 +637,8 @@ impl Progress {
             winui::name_window(ui, &title_now);
             // Painted in the pass that closes it too (see dialogs::close_requested).
             let close = crate::dialogs::close_requested(ui);
-            if !close && minimize_hides && ui.ctx().input(|i| i.viewport().minimized == Some(true))
-            {
+            let viewport_min = ui.ctx().input(|i| i.viewport().minimized);
+            if !close && self.should_hide_on_minimize(minimize_hides, viewport_min) {
                 return Action::Hide;
             }
             let action = egui::CentralPanel::no_frame()
@@ -638,10 +666,15 @@ impl Progress {
                     match caption {
                         Some(CaptionButton::Close) => Action::Close,
                         Some(CaptionButton::ToTray) => Action::Hide,
-                        Some(CaptionButton::Minimize) if minimize_hides => Action::Hide,
                         Some(CaptionButton::Minimize) => {
-                            crate::dialogs::minimize(ui.ctx(), hwnd);
-                            action
+                            self.start_minimized = false;
+                            self.start_minimized_seen = false;
+                            if minimize_hides {
+                                Action::Hide
+                            } else {
+                                crate::dialogs::minimize(ui.ctx(), hwnd);
+                                action
+                            }
                         }
                         _ => action,
                     }
@@ -703,14 +736,21 @@ impl Progress {
         if closing {
             self.taskbar.set_window(0);
         }
-        crate::dialogs::keep_theme(
+        let start_minimized = self.start_minimized;
+        #[cfg(windows)]
+        let bound_hwnd = self.taskbar.window();
+        #[cfg(not(windows))]
+        let bound_hwnd = None;
+        crate::dialogs::keep_theme_with(
             ctx,
             vid,
             key,
             &title_now,
             crate::theme::dark_surface(),
             !closing,
-            true,
+            !start_minimized,
+            start_minimized,
+            bound_hwnd,
         );
         let action = match (action, self.pending_limit.take()) {
             (Action::None, Some((limit, remember))) => Action::Limit(limit, remember),
@@ -2944,6 +2984,21 @@ mod tests {
         assert_eq!(p.status_drop(), RENAME_DROP);
         p.tab = Tab::Completion;
         assert_eq!(p.status_drop(), RENAME_DROP);
+    }
+
+    #[test]
+    fn start_minimized_stays_on_taskbar_until_restored() {
+        let mut p = Progress::new(1, true).minimized(true);
+        assert!(p.start_minimized);
+        // Even with minimize_to_tray enabled, starting minimized must not hide to tray.
+        assert!(!p.should_hide_on_minimize(true, None));
+        assert!(!p.should_hide_on_minimize(true, Some(true)));
+        assert!(p.start_minimized_seen);
+        // Restoring the window clears the initial state so later minimizes obey minimize_to_tray.
+        assert!(!p.should_hide_on_minimize(true, Some(false)));
+        assert!(!p.start_minimized);
+        assert!(p.should_hide_on_minimize(true, Some(true)));
+        assert!(!p.should_hide_on_minimize(false, Some(true)));
     }
 }
 

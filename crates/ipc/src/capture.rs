@@ -74,6 +74,10 @@ pub struct CaptureRules {
     /// own torrent client (#1058), though TORRENT is in File types. None (not decided yet: an
     /// app that hasn't started since its update): taken, as before (`takes_torrents`).
     pub torrent_handler: Option<bool>,
+    /// Torrent settings (#1958): save `.torrent` web links as normal files instead of opening
+    /// Add torrent. When enabled, browser `.torrent` links still come to MDM to be downloaded
+    /// directly as `.torrent` files.
+    pub torrent_links_as_file: bool,
 }
 
 impl Default for CaptureRules {
@@ -91,6 +95,7 @@ impl Default for CaptureRules {
             capture_opened: true,
             capture_min_kb: 0,
             torrent_handler: None,
+            torrent_links_as_file: false,
         }
     }
 }
@@ -235,7 +240,8 @@ impl CaptureRules {
         if !self.auto_type(file_name) {
             return Err(Declined::FileType);
         }
-        if !self.takes_torrents() && is_torrent(url, file_name, None) {
+        if !self.takes_torrents() && !self.torrent_links_as_file && is_torrent(url, file_name, None)
+        {
             return Err(Declined::Torrents);
         }
         if self.site_excluded(url) || page.is_some_and(|p| is_web(p) && self.site_excluded(p)) {
@@ -1196,6 +1202,34 @@ mod tests {
         // A type the user listed themselves; and one they took off.
         assert!(clipboard_type("ZIP XYZ", "a.xyz"));
         assert!(!clipboard_type("ZIP", "a.exe"));
+    }
+
+    #[test]
+    fn torrent_links_as_file_takes_browser_torrent_links_even_when_handler_off() {
+        let mut r = CaptureRules {
+            torrent_handler: Some(false),
+            torrent_links_as_file: false,
+            ..CaptureRules::default()
+        };
+        assert_eq!(
+            r.accepts(
+                "https://example.test/ubuntu.torrent",
+                "ubuntu.torrent",
+                CHROME,
+                None
+            ),
+            Err(Declined::Torrents)
+        );
+        r.torrent_links_as_file = true;
+        assert_eq!(
+            r.accepts(
+                "https://example.test/ubuntu.torrent",
+                "ubuntu.torrent",
+                CHROME,
+                None
+            ),
+            Ok(())
+        );
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub struct Batch {
     /// The keys go to To when it opens (a pattern made from a copied address, #709), else to
     /// the address.
     focus_to: bool,
+    /// Save to: one folder for every download (#1973), shown as placeholder when Save to is empty.
+    one_folder: bool,
 }
 
 /// What a pattern's addresses are made from: address, letters, from, to, size.
@@ -52,7 +54,18 @@ impl Batch {
             focused: false,
             cached: None,
             focus_to: false,
+            one_folder: false,
         }
+    }
+
+    /// Use `one_folder` placeholder when Save to is empty (#1973).
+    pub fn with_one_folder(mut self, one: bool) -> Self {
+        self.one_folder = one;
+        self
+    }
+
+    pub fn set_one_folder(&mut self, one: bool) {
+        self.one_folder = one;
     }
 
     /// Add batch download from clipboard (#709): the copied address with its number as the
@@ -407,12 +420,17 @@ impl Batch {
             o.x + 98.0,
             "batch-folder-label",
         );
+        let empty_folder = if self.one_folder {
+            crate::i18n::t("Default downloads folder")
+        } else {
+            crate::i18n::t("Each file's category folder")
+        };
         winui::folder_box(
             ui,
             r(o, 102.0, 354.0, 362.0, 21.0),
             &mut self.folder,
             "batch-folder",
-            Some(crate::i18n::t("Each file's category folder")),
+            Some(empty_folder),
         );
 
         let valid = !urls.is_empty();

@@ -418,11 +418,42 @@ pub fn cookie_trouble(line: &str) -> bool {
 /// as MDM's downloads. The app shares it as it changes ([`set_proxy`]).
 static PROXY: std::sync::RwLock<mdm_engine::Proxy> =
     std::sync::RwLock::new(mdm_engine::Proxy::None);
+/// Per-site rules (proxy overrides #1960), kept in step by the app and CLI.
+static SITE_RULES: std::sync::RwLock<Vec<mdm_ipc::siterules::SiteRule>> =
+    std::sync::RwLock::new(Vec::new());
 
 /// The proxy every helper run goes through (the app's setting).
 pub fn set_proxy(proxy: mdm_engine::Proxy) {
     if *PROXY.read().unwrap() != proxy {
         *PROXY.write().unwrap() = proxy;
+    }
+}
+
+/// Site rules whose proxy overrides apply to helper runs (`yt-dlp`, `gallery-dl`) when no
+/// adapter relay is holding the run (#1960).
+pub fn set_site_rules(rules: Vec<mdm_ipc::siterules::SiteRule>) {
+    if *SITE_RULES.read().unwrap() != rules {
+        *SITE_RULES.write().unwrap() = rules;
+    }
+}
+
+fn site_rule_proxy(url: Option<&url::Url>) -> Option<mdm_engine::Proxy> {
+    let url = url?;
+    let applied = {
+        let rules = SITE_RULES.read().unwrap();
+        if rules.is_empty() {
+            return None;
+        }
+        mdm_ipc::siterules::for_url(&rules, &[], url)
+    };
+    match applied.proxy.as_deref()? {
+        "" => Some(mdm_engine::Proxy::None),
+        typed => mdm_ipc::siterules::proxy_url(typed).map(|u| mdm_engine::Proxy::Manual {
+            url: u,
+            login: applied.proxy_login,
+            http: true,
+            https: true,
+        }),
     }
 }
 
@@ -515,7 +546,7 @@ fn manual_skips(proxy: &mdm_engine::Proxy, url: Option<&url::Url>) -> Option<&'s
 /// Give `helper` the proxy for `url`: returns the arguments to pass (before `--`).
 fn through_proxy(cmd: &mut Command, url: Option<&str>) -> Vec<String> {
     let page = url.and_then(|u| url::Url::parse(u).ok());
-    let proxy = PROXY.read().unwrap().clone();
+    let proxy = site_rule_proxy(page.as_ref()).unwrap_or_else(|| PROXY.read().unwrap().clone());
     // Said in MDM's log once for each setting (#1448: it went straight to YouTube unsaid).
     if let Some(scheme) = manual_skips(&proxy, page.as_ref()) {
         static SAID: Mutex<Option<mdm_engine::Proxy>> = Mutex::new(None);
@@ -2241,6 +2272,55 @@ mod tests {
         set_proxy(Proxy::None);
         let none = args_of(&ytdlp(exe, &[], &["-J".into()], url).unwrap());
         assert!(!none.iter().any(|a| a == "--proxy"));
+
+        // #1960: site rule proxy overrides global proxy (and "No proxy" disables it) for matching sites.
+        set_proxy(Proxy::Manual {
+            url: "http://127.0.0.1:10808".into(),
+            login: None,
+            http: true,
+            https: true,
+        });
+        set_site_rules(vec![
+            mdm_ipc::siterules::SiteRule {
+                site: "*.proxy-site.example".into(),
+                proxy: Some("socks5://10.0.0.2:1080".into()),
+                proxy_user: "alice".into(),
+                proxy_pass: "s3cret".into(),
+                ..Default::default()
+            },
+            mdm_ipc::siterules::SiteRule {
+                site: "*.direct-site.example".into(),
+                proxy: Some(String::new()),
+                ..Default::default()
+            },
+        ]);
+        let matching = ytdlp(
+            exe,
+            &[],
+            &["-J".into()],
+            "https://v.proxy-site.example/watch",
+        )
+        .unwrap();
+        assert!(!args_of(&matching).iter().any(|a| a.contains("s3cret")));
+        assert_eq!(
+            proxied(&matching).as_deref(),
+            Some("socks5://alice:s3cret@10.0.0.2:1080")
+        );
+        let direct = args_of(
+            &ytdlp(
+                exe,
+                &[],
+                &["-J".into()],
+                "https://v.direct-site.example/watch",
+            )
+            .unwrap(),
+        );
+        assert!(!direct.iter().any(|a| a == "--proxy"));
+        let other = args_of(&ytdlp(exe, &[], &["-J".into()], url).unwrap());
+        let at = other.iter().position(|a| a == "--proxy").unwrap();
+        assert_eq!(other[at + 1], "http://127.0.0.1:10808");
+        set_site_rules(Vec::new());
+        set_proxy(Proxy::None);
     }
 
     fn yt(chosen: Option<&BrowserCookies>, ours: &[&str]) -> Vec<String> {

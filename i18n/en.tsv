@@ -495,6 +495,8 @@
 #. message or event log entry in the main window
 #. View menu: a check item; dark mode on, whatever the system's setting
 	Always dark	Always dark
+#. button in a dialog box
+	Always for this site	Always for this site
 #. text in the Options window
 #. Options → Archives: where extracted files go
 	Always into a folder named after it	Always into a folder named after it
@@ -798,6 +800,10 @@
 #. text in the Options window
 #. Options → DNS over TLS: label before the name the server's certificate shows
 	Certificate name:	Certificate name:
+#. text in the Options window
+#. Options → Connection: open the list of permanently trusted HTTPS server certificates (#1964)
+#. the trailing ... means it is still going on: keep it
+	Certificates...	Certificates...
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Chad	Chad
@@ -834,6 +840,9 @@
 #. text in the Options window
 #. tooltip of "Keep private-window downloads in the list": checked, downloads from a browser's private (incognito) window are saved in the list and survive MDM closing or restarting; unchecked, they are kept in memory only and are gone when MDM closes. Their cookies are never saved.
 	Checked, downloads from a browser's private window are saved in the list and are still there when MDM restarts; unchecked, they are kept in memory only and are gone when MDM closes. Their cookies are never saved	Checked, downloads from a browser's private window are saved in the list and are still there when MDM restarts; unchecked, they are kept in memory only and are gone when MDM closes. Their cookies are never saved
+#. text in the Options window
+#. tooltip of "One folder for every download" in Options → Save to
+	Checked, every download saves straight into the General folder instead of a category subfolder; per-category folders stay saved if you turn this off later	Checked, every download saves straight into the General folder instead of a category subfolder; per-category folders stay saved if you turn this off later
 #. message or event log entry in the main window
 #. event log entry after Recheck: {have} and {total} are sizes ("1.2 GB of 4 GB there")
 	Checked: {have} of {total} there	Checked: {have} of {total} there
@@ -1007,6 +1016,8 @@
 	Connections and Limits	Connections and Limits
 #. text in the Options window
 	Connections:	Connections:
+#. button in a dialog box
+	Continue once	Continue once
 #. link (opens a web page) in the Help menu's windows (About, updates, shortcuts, Tell a friend)
 	Contributors	Contributors
 #. text in countries.rs
@@ -1072,6 +1083,9 @@
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Curaçao	Curaçao
+#. text in the Add torrent window
+#. Torrent settings (#1959), above the multiline box for custom tracker URLs
+	Custom trackers added to new public torrents (one a line):	Custom trackers added to new public torrents (one a line):
 #. text in the Options window
 	Customize "Download progress" dialog	Customize "Download progress" dialog
 #. text in the Options window
@@ -1123,6 +1137,8 @@
 	Default download directory for "{category}" category	Default download directory for "{category}" category
 #. page title in the Options window
 	Default download settings	Default download settings
+#. text in the Batch download window
+	Default downloads folder	Default downloads folder
 #. text in the Options window
 	Default max. conn. number	Default max. conn. number
 #. text in the main window's messages (deleting downloads' files); button in a dialog box; button in the Options window; button in rssdlg.rs; text in torrent downloads
@@ -1200,6 +1216,9 @@
 #. button in extension.rs
 #. button in the browser extension's window: stop offering it at each start
 	Don't ask again	Don't ask again
+#. option (radio button) in the Options window
+#. Options → Downloads → Download progress dialog: don't open when a download starts
+	Don't show	Don't show
 #. text in the Options window
 #. checkbox, Options → Downloads: Download complete and MDM's other windows that open by themselves wait while a full-screen game, app or video, a presentation or the locked screen is on, and show when the user is back
 	Don't show pop-ups while a full-screen app or presentation is running	Don't show pop-ups while a full-screen app or presentation is running
@@ -1238,6 +1257,9 @@
 	Download failed	Download failed
 #. window title in a dialog box
 	Download File Info	Download File Info
+#. text in the Add torrent window
+#. tooltip of "Save .torrent links as normal downloads" in Torrent settings
+	Download http/https .torrent links from your browser or Add URL as normal .torrent files instead of opening Add torrent. Magnet links and .torrent files from your computer still open Add torrent.	Download http/https .torrent links from your browser or Add URL as normal .torrent files instead of opening Add torrent. Magnet links and .torrent files from your computer still open Add torrent.
 #. text in the Add torrent window
 #. Add torrent, a checkbox: download the files from their start, to watch a video while it downloads
 	Download in order	Download in order
@@ -1422,6 +1444,9 @@
 #. checkbox in the Download video window; text in the Download video window
 #. checkbox in Download video: the chapters a video's page lists (YouTube's, for one) go into the video file, where players show them and skip between them
 	Embed chapters	Embed chapters
+#. text in the Download video window
+#. checkbox in Download video (for audio-only downloads): embed the video's cover thumbnail into MP3, M4A, FLAC or Opus files
+	Embed cover	Embed cover
 #. text in gallerydlg.rs
 #. in Download a gallery, after the "Files at most" box
 	Empty: all of them. On most sites the newest come first.	Empty: all of them. On most sites the newest come first.
@@ -1935,6 +1960,9 @@
 	http	http
 #. checkbox in the Options window
 	https	https
+#. text in the Options window
+#. Trusted certificates window: explanation
+	HTTPS servers whose certificate you chose to always trust, checked by server address and SHA-256 fingerprint.	HTTPS servers whose certificate you chose to always trust, checked by server address and SHA-256 fingerprint.
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Hungary	Hungary
@@ -2489,6 +2517,9 @@
 #. text in the Options window
 #. checkbox: the Minimize button hides MDM's windows to the notification area (system tray) instead of the taskbar
 	Minimize to the notification area	Minimize to the notification area
+#. text in the Options window
+#. description inside Options → Downloads → Customize "Download progress" dialog
+	Minimized downloads start on the taskbar without taking focus. When off, downloads go on in the main window's list; double-click one there to see its progress.	Minimized downloads start on the taskbar without taking focus. When off, downloads go on in the main window's list; double-click one there to see its progress.
 #. text in rssdlg.rs; text in the Add torrent window
 #. RSS feeds window: the unit after the minutes box
 #. Torrent settings: the unit after the minutes box
@@ -2674,6 +2705,9 @@
 	Network adapter:	Network adapter:
 #. text in errors.rs
 	network error	network error
+#. text in the Add torrent window
+#. Torrent settings (#1959), under custom trackers box
+	Never added to private torrents. Valid schemes: http, https, udp.	Never added to private torrents. Valid schemes: http, https, udp.
 #. text in the Options window
 	Never show it on these sites:	Never show it on these sites:
 #. button in the Options window
@@ -2949,6 +2983,9 @@
 	Once it is added, this window says so. Chrome may also ask by itself at its next start.	Once it is added, this window says so. Chrome may also ask by itself at its next start.
 #. text in the Options window
 	One address per line; * stands for any text: example.com/private/*	One address per line; * stands for any text: example.com/private/*
+#. checkbox in the Options window
+#. checkbox in Options → Save to: put every download straight in the General folder
+	One folder for every download	One folder for every download
 #. text in the Options window
 #. Archive passwords window: how the list is used
 	One password per line, tried in this order on an encrypted archive before MDM asks. The one that fits moves to the top.	One password per line, tried in this order on an encrypted archive before MDM asks. The one that fits moves to the top.
@@ -2966,6 +3003,9 @@
 #. text in the Scheduler window
 #. the Scheduler, under "Wake the computer to run this queue" (Linux): the computer's wake alarm can be set by an administrator only
 	Only an administrator can allow this	Only an administrator can allow this
+#. text in a dialog box
+#. HTTPS certificate prompt explanation
+	Only continue if you trust this exact server and certificate fingerprint. If its certificate changes later, MDM will ask again.	Only continue if you trust this exact server and certificate fingerprint. If its certificate changes later, MDM will ask again.
 #. tooltip (why a control is greyed) in the Download video window
 #. why "Put them into the video" is greyed: the chosen file type can't hold subtitles
 	Only MP4 and MKV videos can hold subtitles	Only MP4 and MKV videos can hold subtitles
@@ -3041,6 +3081,12 @@
 #. text in the Options window
 #. Options → Add an account: label before the field for the service's API token (the other way to sign in)
 	Or paste your API token:	Or paste your API token:
+#. text in the Download video window
+#. suffix on the original audio track in the Sound language list
+	original	original
+#. text in the Options window
+#. first choice in Options → Regional → Preferred sound language
+	Original (video's own language)	Original (video's own language)
 #. text in the Link grabber window
 #. Link grabber: the box that edits the selected package
 	Package	Package
@@ -3091,9 +3137,10 @@
 	Part	Part
 #. text in the Batch download window; text in a dialog box; label in the Options window; text in the Options window; text in a download's Properties window
 	Password	Password
-#. text in the Link grabber window; text in the Options window
+#. text in the Link grabber window; text in the Options window; text in requestedit.rs
 #. Link grabber: the package's archives' password (a label before its box)
 #. Options → Add an account: label before the field for the password at the debrid service
+#. Site rule proxy: optional proxy password
 	Password:	Password:
 #. text in the Add torrent window
 	Paste a magnet link or choose a .torrent file, then Look up.	Paste a magnet link or choose a .torrent file, then Look up.
@@ -3166,6 +3213,9 @@
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Portugal	Portugal
+#. text in the Options window
+#. Options → Regional → Video sound language: label before the language combo box
+	Preferred language:	Preferred language:
 #. text in debrid.rs
 #. Options → Accounts: a debrid account with premium (no end date given)
 	premium	premium
@@ -3273,6 +3323,9 @@
 #. event log entry: Reannounce failed, with the reason
 #. {error} = an error message (keep the braces as they are)
 	Reannounce failed: {error}	Reannounce failed: {error}
+#. text in the Options window
+#. Trusted certificates: column title
+	Reason	Reason
 #. text in a download's progress window
 #. column title: how much came from the peer
 	Received	Received
@@ -3436,6 +3489,9 @@
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Saudi Arabia	Saudi Arabia
+#. checkbox in the Add torrent window
+#. Torrent settings (#1958): save web .torrent links directly instead of opening Add torrent
+	Save .torrent links as normal downloads	Save .torrent links as normal downloads
 #. text in a dialog box
 	Save As	Save As
 #. text in gallerydlg.rs; text in the Options window; text in the Add torrent window; text in the Download video window
@@ -3473,6 +3529,9 @@
 	Search:	Search:
 #. text in the Batch download window
 	Second file:	Second file:
+#. window title in a dialog box
+#. window title: HTTPS certificate warning prompt (#1964)
+	Security certificate warning	Security certificate warning
 #. text in preview.rs
 #. the preview pane when no download is selected, under its title
 	Select a download to see its picture and details here.	Select a download to see its picture and details here.
@@ -3523,10 +3582,14 @@
 #. a country's name (where a download's server is)
 	Serbia	Serbia
 #. text in a dialog box; text in the Options window; text in a download's progress window
+#. Trusted certificates: column title
 #. label before where a download's server is (its country and round trip)
 	Server	Server
 #. text in the Options window; text in a download's Properties window
 	Server:	Server:
+#. text in a dialog box
+#. HTTPS certificate prompt: {server} is host:port
+	Server: {server}	Server: {server}
 #. text in the Options window
 #. Options → DNS settings: label before the DNS servers' addresses, as IP addresses
 	Servers:	Servers:
@@ -3561,6 +3624,12 @@
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Seychelles	Seychelles
+#. text in the Options window
+#. Trusted certificates: column title
+	SHA-256	SHA-256
+#. text in a dialog box
+#. HTTPS certificate prompt: SHA-256 fingerprint label
+	SHA-256 fingerprint:	SHA-256 fingerprint:
 #. text in a download's progress window
 #. sent divided by received
 	Share ratio	Share ratio
@@ -3606,8 +3675,6 @@
 	Show details >>	Show details >>
 #. checkbox in the Options window; checkbox in a download's progress window
 	Show download complete dialog	Show download complete dialog
-#. checkbox in the Options window
-	Show download progress dialog when a download starts	Show download progress dialog when a download starts
 #. text in the Options window
 #. checkbox: a click on MDM's icon in the notification area (system tray) shows a small panel over it with the downloads now running, their progress, Pause and Cancel; unticked, the click shows or hides the main window
 	Show downloads when the notification area icon is clicked	Show downloads when the notification area icon is clicked
@@ -3617,6 +3684,12 @@
 #. text in extension.rs
 #. button in the browser extension's window: open the tutorial that adds the extension
 	Show me how	Show me how
+#. option (radio button) in the Options window
+#. Options → Downloads → Download progress dialog: open minimized on the taskbar without taking focus
+	Show minimized	Show minimized
+#. option (radio button) in the Options window
+#. Options → Downloads → Download progress dialog: open normally when a download starts
+	Show normally	Show normally
 #. what a keyboard shortcut does in the Help menu's windows (About, updates, shortcuts, Tell a friend)
 	Show or hide the preview pane	Show or hide the preview pane
 #. checkbox in the Options window
@@ -3750,6 +3823,9 @@
 	some of its volumes are still downloading	some of its volumes are still downloading
 #. text in a dialog box
 	Some of the torrent's files are already in this folder:	Some of the torrent's files are already in this folder:
+#. text in the Download video window
+#. label before the list of sound languages when a video has dubbed tracks
+	Sound	Sound
 #. text in the Options window
 	Sound file	Sound file
 #. page title in the Options window
@@ -4304,11 +4380,26 @@
 #. the Download video window: the site's certificate is trusted neither by yt-dlp nor by the computer (asked again with the computer's certificates, #955); usually an antivirus or a proxy that reads secure (HTTPS) connections signs sites with a certificate of its own
 	The site's certificate isn't trusted, by yt-dlp nor by this computer: an antivirus's web filter or a proxy that reads HTTPS may be in the way. Turn its HTTPS scanning off, or add its certificate to the computer's, then look the page up again.	The site's certificate isn't trusted, by yt-dlp nor by this computer: an antivirus's web filter or a proxy that reads HTTPS may be in the way. Turn its HTTPS scanning off, or add its certificate to the computer's, then look the page up again.
 #. text in errors.rs
+#. why a certificate was refused (#1964): {date} is when it expired (UTC)
+	the site's security certificate expired on {date}	the site's security certificate expired on {date}
+#. text in errors.rs
 #. why a download failed: the site's security certificate (what proves a secure, HTTPS, site is the one it says) is past its end date. Browsers warn about the same site
 	the site's security certificate has expired, so MDM can't be sure it's the real site (your browser warns about it too)	the site's security certificate has expired, so MDM can't be sure it's the real site (your browser warns about it too)
 #. text in errors.rs
 #. why a download failed: the site's security certificate was made for other site names than the one in the address
 	the site's security certificate is for another site name, so MDM can't be sure it's the real site (your browser warns about it too)	the site's security certificate is for another site name, so MDM can't be sure it's the real site (your browser warns about it too)
+#. text in errors.rs
+#. why a certificate was refused (#1964): signed by an unknown authority
+	the site's security certificate is from an untrusted issuer	the site's security certificate is from an untrusted issuer
+#. text in errors.rs
+#. why a certificate was refused (#1964): {names} are the domain names on the certificate
+	the site's security certificate is issued for {names}	the site's security certificate is issued for {names}
+#. text in errors.rs
+#. why a certificate was refused (#1964): {date} is when it becomes valid (UTC)
+	the site's security certificate is not valid until {date}	the site's security certificate is not valid until {date}
+#. text in errors.rs
+#. why a certificate was refused (#1964): signed by the site itself
+	the site's security certificate is self-signed and not trusted by this computer	the site's security certificate is self-signed and not trusted by this computer
 #. text in errors.rs
 #. why a download failed: the site's security certificate is made for other uses than a website (its "extended key usage" leaves out web servers)
 	the site's security certificate isn't made for websites, so MDM can't be sure it's the real site	the site's security certificate isn't made for websites, so MDM can't be sure it's the real site
@@ -4645,6 +4736,10 @@
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Trinidad and Tobago	Trinidad and Tobago
+#. window title in the Options window; text in the Options window
+#. window title: permanently trusted HTTPS server certificates (#1964)
+#. Trusted certificates window: list name for screen readers
+	Trusted certificates	Trusted certificates
 #. button in helpers.rs
 	Try again	Try again
 #. text in errors.rs
@@ -4887,6 +4982,9 @@
 #. text in the Options window
 	Used by the list of downloads and the Scheduler.	Used by the list of downloads and the Scheduler.
 #. text in the Options window
+#. Options → Regional → Video sound language: explains fallback to original track
+	Used when a video offers dubbed sound tracks; falls back to the original track when unavailable.	Used when a video offers dubbed sound tracks; falls back to the original track when unavailable.
+#. text in the Options window
 #. column title: the user name
 	User	User
 #. text in the Options window
@@ -4905,7 +5003,8 @@
 #. text in requestedit.rs
 #. Site rule / a download's Connection settings: label before the User-Agent box (the name the browser or program gives itself to sites)
 	User-Agent:	User-Agent:
-#. text in the Options window
+#. text in the Options window; text in requestedit.rs
+#. Site rule proxy: optional proxy user name
 	User:	User:
 #. label in the Options window
 	UserName	UserName
@@ -4957,6 +5056,9 @@
 	Video	Video
 #. text in the Download video window
 	Video lookups use yt-dlp (about 23 MB, checked against its signature).	Video lookups use yt-dlp (about 23 MB, checked against its signature).
+#. group box title in the Options window
+#. Options → Regional: group box title for preferred audio track language on dubbed videos
+	Video sound language	Video sound language
 #. text in playlistdlg.rs
 #. what a screen reader calls the list of a playlist's videos
 	Videos	Videos
@@ -4979,6 +5081,8 @@
 #. why an archive wasn't extracted (after "Couldn't extract {name}: "); {n} is the volume's number
 #. {n} = a number (keep the braces as they are)
 	volume {n} of it is missing	volume {n} of it is missing
+#. tab in the main window
+	VPN	VPN
 #. text in remote.rs
 #. remote control page (on a phone): codes were tried too fast
 	Wait a moment, then try again.	Wait a moment, then try again.
@@ -5018,6 +5122,9 @@
 #. text in preview.rs
 #. label in the preview pane: the web page the download was found on
 	Web page:	Web page:
+#. tooltip (why a control is greyed) in the Download video window
+#. why "Embed cover" is greyed in Download video: WEBM audio files cannot hold an embedded cover image
+	WEBM files are saved without a cover	WEBM files are saved without a cover
 #. text in the Scheduler window
 	Wednesday	Wednesday
 #. text in countries.rs
@@ -5034,8 +5141,6 @@
 #. text in remote.rs
 #. remote control page (on a phone): label of the choice: start the new download now, or let it wait in a queue
 	When	When
-#. text in the Options window
-	When it is off, downloads go on in the main window's list. Double-click one there to see its progress.	When it is off, downloads go on in the main window's list. Double-click one there to see its progress.
 #. text in the Batch download window
 	Wildcard size	Wildcard size
 #. text in the Scheduler window

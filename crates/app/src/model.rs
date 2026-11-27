@@ -430,6 +430,21 @@ pub fn category_folder(cat: Category, downloads: &Path, dirs: &[(String, String)
         .unwrap_or_else(|| cat.folder(&base))
 }
 
+/// Where a download in `cat` saves: [`default_downloads`] when `one_folder` is on (#1973),
+/// else [`category_folder`].
+pub fn download_folder(
+    cat: Category,
+    downloads: &Path,
+    dirs: &[(String, String)],
+    one_folder: bool,
+) -> PathBuf {
+    if one_folder {
+        default_downloads(downloads, dirs).into_owned()
+    } else {
+        category_folder(cat, downloads, dirs)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     /// Added with "Download Later", never started.
@@ -2942,6 +2957,26 @@ mod tests {
         assert_eq!(
             category_folder(Category::Video, Path::new("x"), &dirs),
             PathBuf::from(whole)
+        );
+        // One folder for every download (#1973): every category resolves to default_downloads.
+        assert_eq!(
+            download_folder(Category::Video, Path::new("x"), &dirs, true),
+            PathBuf::from("x")
+        );
+        let with_general = vec![
+            ("General".to_owned(), home.join("All").display().to_string()),
+            (
+                "Video".to_owned(),
+                home.join("Movies").display().to_string(),
+            ),
+        ];
+        assert_eq!(
+            download_folder(Category::Video, Path::new("x"), &with_general, true),
+            home.join("All")
+        );
+        assert_eq!(
+            download_folder(Category::Video, Path::new("x"), &with_general, false),
+            home.join("Movies")
         );
     }
 

@@ -321,6 +321,9 @@ pub struct VideoPick {
     pub choice: usize,
     /// The cookie store the choice was made in: the look-up's, or it isn't taken.
     pub store_id: Option<String>,
+    /// Selected dubbed sound track language (#1961), when chosen in the extension menu.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_lang: Option<String>,
 }
 
 impl Command {
@@ -1201,6 +1204,7 @@ mod tests {
                 token: "abc".into(),
                 choice: 2,
                 store_id: None,
+                ..Default::default()
             }),
             startup: true,
             ..Default::default()
@@ -1244,6 +1248,7 @@ mod tests {
                 token: "abc".into(),
                 choice: 3,
                 store_id: Some("firefox-private".into()),
+                ..Default::default()
             })
         );
         let raw: Command =

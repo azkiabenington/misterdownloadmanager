@@ -12,7 +12,7 @@ use egui::{Color32, Pos2, Rect, Stroke, Ui, pos2, vec2};
 use mdm_torrent::{Lookup, LookupStatus, Meta, Source};
 
 use crate::dialogs::{Outcome, window};
-use crate::model::{Category, category_folder};
+use crate::model::{Category, download_folder};
 use crate::torrents::Host;
 // `fill` takes English pixels (made where they are on screen), `text` an English pen.
 use crate::winui::{self, ButtonKind, fill_l as fill, r, text};
@@ -58,6 +58,7 @@ pub struct TorrentDialog {
     create_subfolder: bool,
     downloads: PathBuf,
     category_dirs: Vec<(String, String)>,
+    one_folder: bool,
     /// The torrents the list already has (and the session must keep).
     known: HashSet<String>,
     host: Host,
@@ -239,7 +240,7 @@ impl TorrentDialog {
             Default::default()
         };
         let source = source.unwrap_or_default();
-        let folder = category_folder(Category::Torrents, &downloads, &category_dirs);
+        let folder = download_folder(Category::Torrents, &downloads, &category_dirs, false);
         let mut d = TorrentDialog {
             source,
             folder: folder.display().to_string(),
@@ -247,6 +248,7 @@ impl TorrentDialog {
             create_subfolder: true,
             downloads,
             category_dirs,
+            one_folder: false,
             known,
             host,
             lookup: None,
@@ -274,6 +276,22 @@ impl TorrentDialog {
             d.look_up(rt, ctx);
         }
         d
+    }
+
+    /// Use `one_folder` policy (#1973) while keeping `category_dirs` untouched.
+    pub fn with_one_folder(mut self, one: bool) -> Self {
+        self.one_folder = one;
+        if !self.folder_edited {
+            let cat = self
+                .meta
+                .as_ref()
+                .map(category_of)
+                .unwrap_or(Category::Torrents);
+            self.folder = download_folder(cat, &self.downloads, &self.category_dirs, one)
+                .display()
+                .to_string();
+        }
+        self
     }
 
     /// The clipboard's magnet link in the box, when it holds one and the box is still empty
@@ -402,10 +420,11 @@ impl TorrentDialog {
                     // Open the first two levels; deeper folders start closed.
                     self.open = self.tree.iter().map(|n| n.depth < 2).collect();
                     if !self.folder_edited {
-                        let dir = category_folder(
+                        let dir = download_folder(
                             category_of(&meta),
                             &self.downloads,
                             &self.category_dirs,
+                            self.one_folder,
                         );
                         self.folder = dir.display().to_string();
                     }
@@ -1107,7 +1126,12 @@ impl TorrentDialog {
 pub struct TorrentSettings {
     share: bool,
     assoc: bool,
+    /// Save `.torrent` HTTP/HTTPS links as normal downloads (#1958).
+    links_as_file: bool,
     net: Net,
+    /// Extra tracker URLs, one per line (#1959).
+    custom_trackers: String,
+    trackers_error: Option<String>,
     /// The port box's text (digits; empty: any).
     port: String,
     /// Proxy / Socks has a SOCKS5 proxy torrents can use.
@@ -1155,6 +1179,8 @@ pub struct Net {
     /// given).
     pub public_trackers: bool,
     pub public_list: String,
+    /// Custom trackers (#1959) added to new public torrents.
+    pub custom_trackers: Vec<String>,
 }
 
 impl Net {
@@ -1171,6 +1197,7 @@ impl Net {
             stop_idle: s.torrent_stop_idle,
             public_trackers: s.torrent_public_trackers,
             public_list: s.public_trackers_list().to_owned(),
+            custom_trackers: s.torrent_custom_trackers.clone(),
         }
     }
 
@@ -1192,30 +1219,72 @@ impl Net {
         } else {
             list.to_owned()
         };
+        s.torrent_custom_trackers = self.custom_trackers;
     }
 }
 
-/// What OK gives: keep sharing, associations, the network, the upload limit (on, KBytes/sec).
+/// What OK gives: keep sharing, associations, `.torrent` links mode, the network, upload, seeding.
 pub struct TorrentChoice {
     pub share: bool,
     pub assoc: bool,
+    pub links_as_file: bool,
     pub net: Net,
     pub upload: (bool, u64),
     pub seeding: Seeding,
 }
 
+/// Validate tracker URLs entered one per line (`http`/`https`/`udp` and non-local/LAN).
+pub(crate) fn parse_tracker_lines(text: &str, allow_empty: bool) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let tracker = url::Url::parse(line)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https" | "udp") && u.host().is_some());
+        if tracker.is_none() {
+            return Err(crate::i18n::fmt(
+                // i18n: Add trackers: a line that isn't a tracker's address (http, https or udp)
+                crate::i18n::t("Not a tracker address: {line}"),
+                &[("line", &crate::i18n::ltr(line))],
+            ));
+        }
+        // The rule every torrent's trackers follow (#40), told here rather than dropped
+        // out of sight.
+        if !mdm_torrent::trackers::allowed(line, false) {
+            return Err(crate::i18n::fmt(
+                // i18n: Add trackers: MDM never contacts a tracker on this computer or the local network
+                crate::i18n::t(
+                    "A tracker on this computer or the local network is never contacted: {line}",
+                ),
+                &[("line", &crate::i18n::ltr(line))],
+            ));
+        }
+        if !out.iter().any(|o| o == line) {
+            out.push(line.to_owned());
+        }
+    }
+    if out.is_empty() && !allow_empty {
+        // i18n: Add trackers: OK with an empty box
+        return Err(crate::i18n::t("Enter a tracker's address, one a line").to_owned());
+    }
+    Ok(out)
+}
+
 impl TorrentSettings {
     pub fn new(s: &crate::settings::Settings) -> Self {
         let net = Net::of(s);
+        let custom_trackers = net.custom_trackers.join("\n");
         TorrentSettings {
             share: s.torrent_keep_sharing,
             assoc: s.torrent_associations == Some(true),
+            links_as_file: s.torrent_links_as_file,
             port: if net.port == 0 {
                 String::new()
             } else {
                 net.port.to_string()
             },
             net,
+            custom_trackers,
+            trackers_error: None,
             socks: s.socks5_proxy().is_some(),
             upload_on: s.torrent_upload_on,
             upload_kb: s.torrent_upload_kb.max(1).to_string(),
@@ -1231,7 +1300,7 @@ impl TorrentSettings {
             ctx,
             "torrent-settings",
             "Torrent settings",
-            [470.0, 610.0],
+            [470.0, 720.0],
             false,
             winui::BG(),
             |ui, o| {
@@ -1333,6 +1402,19 @@ impl TorrentSettings {
                     o.x + 456.0,
                     ("torrent-settings", 2),
                 );
+                winui::checkbox(
+                    ui,
+                    pos2(o.x + 14.0, o.y + 150.0),
+                    &mut self.links_as_file,
+                    // i18n: Torrent settings (#1958): save web .torrent links directly instead of opening Add torrent
+                    "Save .torrent links as normal downloads",
+                    true,
+                )
+                .on_hover_text(crate::i18n::t(
+                    // i18n: tooltip of "Save .torrent links as normal downloads" in Torrent settings
+                    "Download http/https .torrent links from your browser or Add URL as normal .torrent files instead of opening Add torrent. Magnet links and .torrent files from your computer still open Add torrent.",
+                ));
+                let o = pos2(o.x, o.y + 26.0);
                 winui::etched_h(&p, o.x + 14.0, o.y + 150.0, 442.0);
                 let n = &mut self.net;
                 winui::checkbox(
@@ -1569,9 +1651,50 @@ impl TorrentSettings {
                     o.x + 456.0,
                     ("torrent-settings", 10),
                 );
+                winui::fit(
+                    ui,
+                    &p,
+                    o.x + 14.0,
+                    o.y + 572.0,
+                    // i18n: Torrent settings (#1959), above the multiline box for custom tracker URLs
+                    crate::i18n::t("Custom trackers added to new public torrents (one a line):"),
+                    winui::TEXT(),
+                    o.x + 456.0,
+                    ("torrent-settings", 11),
+                );
+                let before_trackers = self.custom_trackers.clone();
+                let trackers_field = winui::multiline_light(
+                    ui,
+                    r(o, 14.0, 578.0, 442.0, 52.0),
+                    &mut self.custom_trackers,
+                    "torrent-custom-trackers",
+                    true,
+                );
+                if self.custom_trackers != before_trackers {
+                    self.trackers_error = None;
+                }
+                let (trackers_line, trackers_color) = match &self.trackers_error {
+                    Some(e) => (e.as_str(), winui::ERROR()),
+                    None => (
+                        // i18n: Torrent settings (#1959), under custom trackers box
+                        crate::i18n::t(
+                            "Never added to private torrents. Valid schemes: http, https, udp.",
+                        ),
+                        winui::MUTED(),
+                    ),
+                };
+                winui::paragraph(
+                    &p,
+                    o.x + 14.0,
+                    o.y + 644.0,
+                    trackers_line,
+                    trackers_color,
+                    o.x + 456.0,
+                    12.0,
+                );
                 let ok = winui::button(
                     ui,
-                    r(o, 298.0, 578.0, 77.0, 21.0),
+                    r(o, 298.0, 668.0, 77.0, 21.0),
                     "OK",
                     ButtonKind::Default,
                     false,
@@ -1580,7 +1703,7 @@ impl TorrentSettings {
                 .clicked();
                 let cancel = winui::button(
                     ui,
-                    r(o, 381.0, 578.0, 77.0, 21.0),
+                    r(o, 381.0, 668.0, 77.0, 21.0),
                     "Cancel",
                     ButtonKind::Normal,
                     false,
@@ -1589,22 +1712,35 @@ impl TorrentSettings {
                 .clicked();
                 if cancel || winui::escape_pressed(ui) {
                     Outcome::Closed
-                } else if ok || winui::enter_pressed(ui) {
-                    let mut net = self.net.clone();
-                    net.port = self.port.parse().unwrap_or(0);
-                    Outcome::Done(TorrentChoice {
-                        share: self.share,
-                        assoc: self.assoc,
-                        net,
-                        upload: (self.upload_on, self.upload_kb.parse().unwrap_or(0).max(1)),
-                        seeding: Seeding {
-                            ratio_on: self.stop_ratio_on,
-                            // Not a number: the default, 2.00.
-                            ratio: ratio_hundredths(&self.stop_ratio).unwrap_or(200),
-                            minutes_on: self.stop_min_on,
-                            minutes: self.stop_min.parse().unwrap_or(0).max(1),
-                        },
-                    })
+                } else if ok || (!trackers_field.has_focus() && winui::enter_pressed(ui)) {
+                    match parse_tracker_lines(&self.custom_trackers, true) {
+                        Ok(custom_trackers) => {
+                            let mut net = self.net.clone();
+                            net.port = self.port.parse().unwrap_or(0);
+                            net.custom_trackers = custom_trackers;
+                            Outcome::Done(TorrentChoice {
+                                share: self.share,
+                                assoc: self.assoc,
+                                links_as_file: self.links_as_file,
+                                net,
+                                upload: (
+                                    self.upload_on,
+                                    self.upload_kb.parse().unwrap_or(0).max(1),
+                                ),
+                                seeding: Seeding {
+                                    ratio_on: self.stop_ratio_on,
+                                    // Not a number: the default, 2.00.
+                                    ratio: ratio_hundredths(&self.stop_ratio).unwrap_or(200),
+                                    minutes_on: self.stop_min_on,
+                                    minutes: self.stop_min.parse().unwrap_or(0).max(1),
+                                },
+                            })
+                        }
+                        Err(e) => {
+                            self.trackers_error = Some(e);
+                            Outcome::Open
+                        }
+                    }
                 } else {
                     Outcome::Open
                 }
@@ -1637,38 +1773,7 @@ impl AddTrackers {
 
     /// The addresses typed, each once, or why one can't be added.
     fn addresses(&self) -> Result<Vec<String>, String> {
-        let mut out: Vec<String> = Vec::new();
-        for line in self.text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let tracker = url::Url::parse(line)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https" | "udp") && u.host().is_some());
-            if tracker.is_none() {
-                return Err(crate::i18n::fmt(
-                    // i18n: Add trackers: a line that isn't a tracker's address (http, https or udp)
-                    crate::i18n::t("Not a tracker address: {line}"),
-                    &[("line", &crate::i18n::ltr(line))],
-                ));
-            }
-            // The rule every torrent's trackers follow (#40), told here rather than dropped
-            // out of sight.
-            if !mdm_torrent::trackers::allowed(line, false) {
-                return Err(crate::i18n::fmt(
-                    // i18n: Add trackers: MDM never contacts a tracker on this computer or the local network
-                    crate::i18n::t(
-                        "A tracker on this computer or the local network is never contacted: {line}",
-                    ),
-                    &[("line", &crate::i18n::ltr(line))],
-                ));
-            }
-            if !out.iter().any(|o| o == line) {
-                out.push(line.to_owned());
-            }
-        }
-        if out.is_empty() {
-            // i18n: Add trackers: OK with an empty box
-            return Err(crate::i18n::t("Enter a tracker's address, one a line").to_owned());
-        }
-        Ok(out)
+        parse_tracker_lines(&self.text, false)
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Outcome<Vec<String>> {
@@ -1889,6 +1994,7 @@ fn visible_rows(tree: &[Node], open: &[bool], show_root: bool) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::category_folder;
     use mdm_torrent::FileEntry;
 
     /// #92: a magnet's wait says what is happening and where the peers came from; after
@@ -2210,5 +2316,46 @@ mod tests {
             category_folder(Category::Video, &dl, &both),
             general.join("Video")
         );
+    }
+
+    #[test]
+    fn one_folder_overrides_torrent_default_without_losing_saved_dirs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let dl = std::env::temp_dir().join("mdm-1973-torrent");
+        let custom_torrent = dl.join("ISOs");
+        let dirs = vec![("Torrents".to_owned(), custom_torrent.display().to_string())];
+        let d = TorrentDialog::new(
+            None,
+            None,
+            Host::new(),
+            HashSet::new(),
+            dl.clone(),
+            dirs,
+            rt.handle(),
+            &ctx,
+        )
+        .with_one_folder(true);
+        assert_eq!(PathBuf::from(&d.folder), dl);
+    }
+
+    #[test]
+    fn custom_trackers_validation_allows_empty_and_rejects_local_or_bad_schemes() {
+        assert_eq!(parse_tracker_lines(" \n \t ", true), Ok(Vec::new()));
+        assert!(parse_tracker_lines("", false).is_err());
+        assert_eq!(
+            parse_tracker_lines(
+                "udp://a.example.org:6969/announce\nhttps://b.example.net/announce\nudp://a.example.org:6969/announce\nhttp://c.example.com/announce",
+                true
+            ),
+            Ok(vec![
+                "udp://a.example.org:6969/announce".to_owned(),
+                "https://b.example.net/announce".to_owned(),
+                "http://c.example.com/announce".to_owned(),
+            ])
+        );
+        assert!(parse_tracker_lines("ftp://a.example.org/announce", true).is_err());
+        assert!(parse_tracker_lines("http://127.0.0.1:6969/announce", true).is_err());
+        assert!(parse_tracker_lines("udp://192.168.1.10:6969/announce", true).is_err());
     }
 }

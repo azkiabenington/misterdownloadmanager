@@ -205,6 +205,71 @@ impl DebridAccount {
     }
 }
 
+/// How a download's progress dialog opens when the download starts (#1041, #1966).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressMode {
+    #[default]
+    Normally,
+    Minimized,
+    Hidden,
+}
+
+impl ProgressMode {
+    /// Whether a new download opens a progress window (normally or minimized on the taskbar).
+    pub fn shown(self) -> bool {
+        self != ProgressMode::Hidden
+    }
+
+    /// Whether the opened progress window starts minimized on the taskbar without taking focus.
+    pub fn minimized(self) -> bool {
+        self == ProgressMode::Minimized
+    }
+}
+
+impl serde::Serialize for ProgressMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ProgressMode::Normally => serializer.serialize_str("normally"),
+            ProgressMode::Minimized => serializer.serialize_str("minimized"),
+            ProgressMode::Hidden => serializer.serialize_str("hidden"),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ProgressMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl serde::de::Visitor<'_> for Visit {
+            type Value = ProgressMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a progress display mode string or boolean")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v {
+                    ProgressMode::Normally
+                } else {
+                    ProgressMode::Hidden
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "normally" | "normal" | "show" | "true" => Ok(ProgressMode::Normally),
+                    "minimized" | "minimised" | "min" => Ok(ProgressMode::Minimized),
+                    "hidden" | "off" | "dont_show" | "false" => Ok(ProgressMode::Hidden),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["normally", "minimized", "hidden"],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -381,6 +446,8 @@ pub struct Settings {
     pub regional: crate::regional::Regional,
     /// Save to: a folder per category (category label → folder); missing = the default.
     pub category_dirs: Vec<(String, String)>,
+    #[serde(default)]
+    pub one_folder: bool,
     pub change_folder_on_last: bool,
     /// The addresses typed into Add URL and the folders downloads were saved to, newest first
     /// (the Address and Save As drop lists, as IDM's UrlHistory.txt).
@@ -392,9 +459,9 @@ pub struct Settings {
     pub mark_downloads: bool,
     /// Downloads.
     pub show_start_dialog: bool,
-    /// Downloads → Customize "Download progress" dialog → Edit... (#1041): a download's
-    /// progress window opens when it starts. Off, it runs in the list (double-click opens it).
-    pub show_progress: bool,
+    /// Downloads → Customize "Download progress" dialog → Edit... (#1041, #1966): how a
+    /// download's progress window opens when it starts (normally, minimized, or not shown).
+    pub show_progress: ProgressMode,
     pub only_add_to_queue: bool,
     pub start_immediately: bool,
     pub queue_panel_later: bool,
@@ -413,9 +480,11 @@ pub struct Settings {
     /// that names a download's server gives its number (`mdm_ipc::siterules::for_url`). A site
     /// rule's number of connections is the exception under its pattern.
     pub conn_exceptions: Vec<(String, u32)>,
-    /// Connection → Site rules (#1778): a User-Agent, the browser-like connection and request
-    /// headers by site pattern, the first rule that matches and sets each giving it. Their
-    /// numbers of connections are in `conn_exceptions`, which older versions read.
+    /// Connection → Site rules (#1778, #1960): a User-Agent, the browser-like connection,
+    /// headers and proxy by site pattern, the first rule that matches and sets each giving it.
+    /// Proxy passwords are kept sealed (`sealed_rules`). Their numbers of connections are in
+    /// `conn_exceptions`, which older versions read.
+    #[serde(with = "sealed_rules")]
     pub site_rules: Vec<mdm_ipc::siterules::SiteRule>,
     /// Proxy / Socks: 0 none, 1 system, 2 automatic script, 3 manual.
     pub proxy_from_browser: bool,
@@ -525,6 +594,14 @@ pub struct Settings {
     pub torrent_public_trackers: bool,
     /// That list's address (empty: `mdm_torrent::public_trackers::DEFAULT_LIST`).
     pub torrent_public_trackers_url: String,
+    /// Torrent settings (#1958): save `.torrent` links from the browser or Add URL as normal
+    /// files instead of opening Add torrent (magnets and local `.torrent` files unchanged).
+    #[serde(default)]
+    pub torrent_links_as_file: bool,
+    /// Torrent settings (#1959): extra tracker URLs (one `http`/`https`/`udp` address per entry)
+    /// added to every new public torrent (never to private torrents, BEP 27).
+    #[serde(default)]
+    pub torrent_custom_trackers: Vec<String>,
     /// Stop the torrent engine when no torrent runs (it stops listening; new settings apply).
     pub torrent_stop_idle: bool,
     /// Torrent settings → "Limit uploading to [n] KBytes/sec" for all torrents together (#39;
@@ -560,6 +637,12 @@ pub struct Settings {
     /// Download video from a page → Split into chapters: split video into multiple files based on
     /// chapters (with ffmpeg). Off; a settings file from before has none: off.
     pub video_split_chapters: bool,
+    /// Download video from a page → Embed cover (#1962): embed the site's video thumbnail into
+    /// audio-only downloads (MP3, M4A, FLAC, Opus) via ffmpeg. On by default.
+    pub video_audio_cover: bool,
+    /// Options → Regional → Preferred sound language (#1961): ISO tag (`"es"`, `"ja"`, etc.) for
+    /// dubbed/multi-language video downloads; empty falls back to the track marked original.
+    pub video_audio_lang: String,
     /// Options → Sites Logins → Cookies for video sites (#229): the browser whose cookies
     /// yt-dlp reads on this computer when the extension passed none (yt-dlp's name: `firefox`,
     /// `chrome`...; empty: off, the default), and its profile (a name or a folder; empty: the
@@ -609,6 +692,21 @@ pub struct Settings {
     pub cnl_on: bool,
     /// Click'n'Load: the sites asked about, each allowed (true) or blocked, by host.
     pub cnl_sites: Vec<(String, bool)>,
+    /// HTTPS server certificates the user chose to always trust (#1964), keyed by `(host, port, sha256)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_certs: Vec<TrustedCertEntry>,
+}
+
+/// One permanently trusted HTTPS server certificate saved in [`Settings::trusted_certs`] (#1964).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrustedCertEntry {
+    pub host: String,
+    pub port: u16,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default)]
+    pub added_at: i64,
 }
 
 /// Options → File types defaults (IDM 6.42), shared with the browser host (mdm_ipc::capture).
@@ -705,13 +803,14 @@ impl Default for Settings {
             capture_min_kb: 0,
             regional: crate::regional::Regional::default(),
             category_dirs: Vec::new(),
+            one_folder: false,
             change_folder_on_last: true,
             url_history: Vec::new(),
             folder_history: Vec::new(),
             set_creation_date: false,
             mark_downloads: true,
             show_start_dialog: true,
-            show_progress: true,
+            show_progress: ProgressMode::Normally,
             only_add_to_queue: false,
             start_immediately: true,
             queue_panel_later: true,
@@ -765,6 +864,8 @@ impl Default for Settings {
             torrent_blocklist: String::new(),
             torrent_public_trackers: false,
             torrent_public_trackers_url: String::new(),
+            torrent_links_as_file: false,
+            torrent_custom_trackers: Vec::new(),
             torrent_stop_idle: true,
             torrent_upload_on: false,
             torrent_upload_kb: 100,
@@ -781,6 +882,8 @@ impl Default for Settings {
             video_subs: Default::default(),
             video_chapters: true,
             video_split_chapters: false,
+            video_audio_cover: true,
+            video_audio_lang: String::new(),
             video_cookies: String::new(),
             video_cookies_profile: String::new(),
             ytdlp_config: false,
@@ -797,6 +900,7 @@ impl Default for Settings {
             grabber_types: String::new(),
             cnl_on: false,
             cnl_sites: Vec::new(),
+            trusted_certs: Vec::new(),
         }
     }
 }
@@ -887,6 +991,28 @@ impl Settings {
                 pw,
             );
         }
+        for (rule, d) in self.site_rules.iter().zip(&mut disk.site_rules) {
+            if !rule.proxy_pass.is_empty() {
+                d.proxy_pass = kept(
+                    format!(
+                        "siterule/{:016x}",
+                        fnv(&format!(
+                            "{}\n{}\n{}",
+                            rule.site,
+                            rule.proxy.as_deref().unwrap_or(""),
+                            rule.proxy_user
+                        ))
+                    ),
+                    &|| {
+                        format!(
+                            "Mister Download Manager: {} ({})",
+                            rule.site, rule.proxy_user
+                        )
+                    },
+                    &rule.proxy_pass,
+                );
+            }
+        }
         pass.finish();
         disk
     }
@@ -920,6 +1046,48 @@ impl Settings {
             1 => mdm_extract::Subfolder::Always,
             2 => mdm_extract::Subfolder::Never,
             _ => mdm_extract::Subfolder::Smart,
+        }
+    }
+
+    /// Pre-approved HTTPS server certificates parsed into engine `(host, port, sha256)` entries (#1964).
+    pub fn engine_trusted_certs(&self) -> Vec<mdm_engine::TrustedCert> {
+        self.trusted_certs
+            .iter()
+            .filter_map(|e| {
+                let fp = mdm_engine::parse_sha256_hex(&e.sha256)?;
+                (!e.host.trim().is_empty())
+                    .then(|| mdm_engine::TrustedCert::new(&e.host, e.port, fp))
+            })
+            .collect()
+    }
+
+    /// Save (or replace for the same `host:port`) an explicitly approved server certificate (#1964).
+    pub fn trust_cert(&mut self, details: &mdm_engine::CertDetails, reason: String, now: i64) {
+        let Some(fp) = details.sha256 else { return };
+        let host = details
+            .host
+            .trim()
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        if host.is_empty() {
+            return;
+        }
+        self.trusted_certs
+            .retain(|e| !(e.port == details.port && e.host.eq_ignore_ascii_case(&host)));
+        self.trusted_certs.push(TrustedCertEntry {
+            host,
+            port: details.port,
+            sha256: mdm_engine::format_sha256(&fp),
+            reason,
+            added_at: now,
+        });
+    }
+
+    /// Remove a saved trusted certificate by index (#1964).
+    #[cfg(test)]
+    pub fn remove_trusted_cert(&mut self, index: usize) {
+        if index < self.trusted_certs.len() {
+            self.trusted_certs.remove(index);
         }
     }
 }
@@ -1002,6 +1170,16 @@ impl Settings {
         downloads: &std::path::Path,
     ) -> std::path::PathBuf {
         crate::model::category_folder(cat, downloads, &self.category_dirs)
+    }
+
+    /// Where a download in `cat` is saved: the default downloads folder when `one_folder` is on
+    /// (#1973), otherwise [`Self::category_dir`].
+    pub fn download_dir(
+        &self,
+        cat: crate::model::Category,
+        downloads: &std::path::Path,
+    ) -> std::path::PathBuf {
+        crate::model::download_folder(cat, downloads, &self.category_dirs, self.one_folder)
     }
 
     /// Manual proxy/socks configuration as it is set (#1558): its type, whether names are looked
@@ -1264,7 +1442,8 @@ impl Settings {
         dir: &std::path::Path,
         downloads: &std::path::Path,
     ) -> bool {
-        if dir.as_os_str().is_empty() || dir == self.category_dir(cat, downloads) {
+        if self.one_folder || dir.as_os_str().is_empty() || dir == self.category_dir(cat, downloads)
+        {
             return false;
         }
         self.set_category_dir(cat, Some(dir.display().to_string()));
@@ -1429,6 +1608,12 @@ pub fn share_proxy(proxy: mdm_engine::Proxy) {
     }
 }
 
+/// Keep the helper processes (`yt-dlp`, `gallery-dl`) in step with Options → Connection → Site
+/// rules (#1960).
+pub fn share_site_rules(rules: &[mdm_ipc::siterules::SiteRule]) {
+    mdm_tools::proc::set_site_rules(rules.to_vec());
+}
+
 /// Keep [`own_net`] on the settings' DNS (cheap when it didn't change), and the helpers' relay
 /// (#35: the servers of video pages and galleries are looked up with it while an adapter is
 /// chosen).
@@ -1466,6 +1651,7 @@ pub fn share_video_settings(s: &Settings) {
     mdm_tools::proc::set_user_config(s.ytdlp_config);
     mdm_tools::video::set_chapters(s.video_chapters);
     mdm_tools::video::set_split_chapters(s.video_split_chapters);
+    mdm_tools::video::set_audio_cover(s.video_audio_cover);
 }
 
 /// The network adapter MDM's connections go through now (#35).
@@ -1514,11 +1700,13 @@ impl Settings {
                     url: self.public_trackers_list().to_owned(),
                     dir,
                 }),
+            custom_trackers: self.torrent_custom_trackers.clone(),
             // Site rules and exceptions (#1778): the command line asks a site as the app does.
             sites: mdm_cli::SiteRules {
                 rules: self.site_rules.clone(),
                 exceptions: self.conn_exceptions.clone(),
             },
+            trusted_certs: self.engine_trusted_certs(),
         }
     }
 }
@@ -1580,6 +1768,47 @@ mod tests {
         net.public_list = "  ".into();
         net.apply(&mut s);
         assert_eq!(s.public_trackers_list(), DEFAULT_LIST);
+    }
+
+    #[test]
+    fn torrent_links_as_file_and_custom_trackers_default_and_round_trip() {
+        use super::Settings;
+        use crate::torrentdlg::Net;
+
+        let s = Settings::default();
+        assert!(!s.torrent_links_as_file);
+        assert!(s.torrent_custom_trackers.is_empty());
+
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.torrent_links_as_file);
+        assert!(old.torrent_custom_trackers.is_empty());
+
+        let mut net = Net::of(&s);
+        net.custom_trackers = vec![
+            "https://tracker.example.org/announce".into(),
+            "udp://tracker.example.net:6969/announce".into(),
+        ];
+        net.apply(&mut old.clone());
+        let mut s2 = s.clone();
+        s2.torrent_links_as_file = true;
+        Net {
+            custom_trackers: vec![
+                "https://tracker.example.org/announce".into(),
+                "udp://tracker.example.net:6969/announce".into(),
+            ],
+            ..Net::of(&s2)
+        }
+        .apply(&mut s2);
+        let back: Settings = serde_json::from_value(serde_json::to_value(&s2).unwrap()).unwrap();
+        assert!(back.torrent_links_as_file);
+        assert_eq!(
+            back.torrent_custom_trackers,
+            [
+                "https://tracker.example.org/announce",
+                "udp://tracker.example.net:6969/announce"
+            ]
+        );
+        assert_eq!(back.cli_net().custom_trackers, back.torrent_custom_trackers);
     }
 
     /// #668: the User-Agent for links added by hand is the default browser's unless one is set.
@@ -1667,6 +1896,17 @@ mod tests {
         assert_eq!(s.category_dir(Category::Video, downloads), chosen);
         assert_ne!(s.category_dir(Category::Music, downloads), chosen);
         assert!(!s.keep_category_dir(Category::Video, chosen, downloads));
+
+        // #1973: One folder for every download uses the default downloads folder without losing
+        // or overwriting saved per-category folders.
+        s.one_folder = true;
+        assert_eq!(s.download_dir(Category::Video, downloads), downloads);
+        assert_eq!(s.download_dir(Category::Music, downloads), downloads);
+        let elsewhere = root.join("elsewhere");
+        assert!(!s.keep_category_dir(Category::Music, &elsewhere, downloads));
+        assert_eq!(s.category_dir(Category::Video, downloads), chosen);
+        s.one_folder = false;
+        assert_eq!(s.download_dir(Category::Video, downloads), chosen);
     }
 
     /// #1563: a list from 0.5.2 that remembered "Also delete the files from disk" ticked (and
@@ -2237,6 +2477,7 @@ mod tests {
                 user_agent: "Rule/1".into(),
                 browser_like: true,
                 headers: vec![("X-A".into(), "1".into())],
+                ..Default::default()
             }],
             ..Settings::default()
         };
@@ -2333,6 +2574,41 @@ mod sealed_logins {
     }
 }
 
+mod sealed_rules {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::sealed::{open, seal};
+
+    pub fn serialize<S: Serializer>(
+        v: &[mdm_ipc::siterules::SiteRule],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        if crate::secrets::is_prepared() {
+            return v.serialize(s);
+        }
+        v.iter()
+            .map(|r| {
+                let mut rule = r.clone();
+                rule.proxy_pass = seal(&rule.proxy_pass);
+                rule
+            })
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<mdm_ipc::siterules::SiteRule>, D::Error> {
+        let mut v = Vec::<mdm_ipc::siterules::SiteRule>::deserialize(d)?;
+        for r in &mut v {
+            if !r.proxy_pass.is_empty() {
+                r.proxy_pass = open(&r.proxy_pass);
+            }
+        }
+        Ok(v)
+    }
+}
+
 /// One secret on disk (the proxy's password, a debrid account's credential, #44). In the
 /// system's keychain once it holds it: the settings then keep its reference (secrets.rs,
 /// `keychain:…`, written by [`Settings::for_disk`]). Until then, and where no keychain is used:
@@ -2422,6 +2698,13 @@ pub(crate) mod sealed {
                     secret: r#"{"kind":"token","token":"rd-s3cret"}"#.into(),
                     ..Default::default()
                 }],
+                site_rules: vec![mdm_ipc::siterules::SiteRule {
+                    site: "*.example.test".into(),
+                    proxy: Some("socks5://10.0.0.1:1080".into()),
+                    proxy_user: "u".into(),
+                    proxy_pass: "rule-s3cret".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
             };
             let json = serde_json::to_string(&s).unwrap();
@@ -2430,11 +2713,13 @@ pub(crate) mod sealed {
                     !json.contains("proxy-s3cret")
                         && !json.contains("rd-s3cret")
                         && !json.contains("zip-s3cret")
+                        && !json.contains("rule-s3cret")
                 );
             }
             let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
             assert_eq!(back.proxy_pass, "proxy-s3cret");
             assert_eq!(back.archive_password_list(), vec!["zip-s3cret", "other"]);
+            assert_eq!(back.site_rules[0].proxy_pass, "rule-s3cret");
             assert!(back.debrid_accounts[0].account().is_some());
             // Never in a debug dump either.
             assert!(!format!("{:?}", back.debrid_accounts).contains("rd-s3cret"));
@@ -2480,6 +2765,84 @@ pub(crate) mod sealed {
             let s: crate::settings::Settings =
                 serde_json::from_value(serde_json::json!({ "close_to_tray": false })).unwrap();
             assert!(!s.close_to_tray);
+        }
+
+        #[test]
+        fn progress_mode_migrates_old_bools_and_round_trips() {
+            let s: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+            assert_eq!(s.show_progress, crate::settings::ProgressMode::Normally);
+            assert!(s.show_progress.shown() && !s.show_progress.minimized());
+
+            let s: crate::settings::Settings =
+                serde_json::from_str(r#"{"show_progress":false}"#).unwrap();
+            assert_eq!(s.show_progress, crate::settings::ProgressMode::Hidden);
+            assert!(!s.show_progress.shown());
+
+            let s: crate::settings::Settings =
+                serde_json::from_str(r#"{"show_progress":true}"#).unwrap();
+            assert_eq!(s.show_progress, crate::settings::ProgressMode::Normally);
+
+            let s = crate::settings::Settings {
+                show_progress: crate::settings::ProgressMode::Minimized,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&s).unwrap();
+            let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.show_progress, crate::settings::ProgressMode::Minimized);
+            assert!(back.show_progress.shown() && back.show_progress.minimized());
+        }
+
+        #[test]
+        fn video_audio_cover_defaults_on_and_round_trips() {
+            let s: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+            assert!(s.video_audio_cover);
+            let mut off = s;
+            off.video_audio_cover = false;
+            let json = serde_json::to_string(&off).unwrap();
+            let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
+            assert!(!back.video_audio_cover);
+        }
+
+        #[test]
+        fn trusted_certs_round_trip_replace_same_site_and_flow_to_cli_net() {
+            let mut s = crate::settings::Settings::default();
+            assert!(s.trusted_certs.is_empty());
+            assert!(s.cli_net().trusted_certs.is_empty());
+
+            let fp1 = [0x11u8; 32];
+            let fp2 = [0x22u8; 32];
+            let d1 = mdm_engine::CertDetails {
+                problem: mdm_engine::CertProblem::Untrusted,
+                host: "Self.Example.COM".into(),
+                port: 8443,
+                sha256: Some(fp1),
+                expired_at: None,
+                not_before: None,
+                self_signed: true,
+                cert_names: Vec::new(),
+            };
+            s.trust_cert(&d1, "self-signed".into(), 1000);
+            assert_eq!(s.trusted_certs.len(), 1);
+            assert_eq!(s.trusted_certs[0].host, "self.example.com");
+            assert_eq!(s.trusted_certs[0].port, 8443);
+
+            // Replacing the cert for the same host:port replaces rather than duplicating.
+            let d2 = mdm_engine::CertDetails {
+                sha256: Some(fp2),
+                ..d1
+            };
+            s.trust_cert(&d2, "rotated".into(), 2000);
+            assert_eq!(s.trusted_certs.len(), 1);
+            assert_eq!(s.cli_net().trusted_certs.len(), 1);
+            assert_eq!(s.cli_net().trusted_certs[0].sha256, fp2);
+
+            let json = serde_json::to_string(&s).unwrap();
+            let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.trusted_certs, s.trusted_certs);
+
+            s.remove_trusted_cert(0);
+            assert!(s.trusted_certs.is_empty());
+            assert!(s.cli_net().trusted_certs.is_empty());
         }
     }
 }

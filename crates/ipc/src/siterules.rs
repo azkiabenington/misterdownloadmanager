@@ -33,12 +33,25 @@ pub struct SiteRule {
     /// Request headers added to every request to these sites (name, value), in this order. One
     /// the download already has (a Referer, a Cookie) is replaced.
     pub headers: Vec<(String, String)>,
+    /// Per-rule proxy (#1960): `None` uses Options ("As in Options"), `Some("")` disables proxy
+    /// ("No proxy"), and `Some(addr)` uses that proxy (`host:port`, `http://...`, `socks5://...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Optional proxy login username when `proxy` is `Some(addr)`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_user: String,
+    /// Optional proxy login password when `proxy` is `Some(addr)` (sealed on disk by the app).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_pass: String,
 }
 
 impl SiteRule {
     /// Whether the rule sets anything besides the number of connections (kept as an exception).
     pub fn sets_anything(&self) -> bool {
-        !self.user_agent.trim().is_empty() || self.browser_like || !self.headers.is_empty()
+        !self.user_agent.trim().is_empty()
+            || self.browser_like
+            || !self.headers.is_empty()
+            || self.proxy.is_some()
     }
 }
 
@@ -51,6 +64,32 @@ pub struct Applied {
     pub headers: Vec<(String, String)>,
     /// From the first exception that matches.
     pub connections: Option<u32>,
+    /// First matching rule's proxy setting: `Some("")` = No proxy, `Some(addr)` = proxy address.
+    pub proxy: Option<String>,
+    /// Optional login `(user, pass)` for `proxy`.
+    pub proxy_login: Option<(String, String)>,
+}
+
+/// Normalize and validate a proxy address (`host:port`, `http://…`, `socks5://…`) without inline
+/// credentials; returns `None` when it is not an address the engine accepts.
+pub fn proxy_url(typed: &str) -> Option<String> {
+    let typed = typed.trim().trim_end_matches('/');
+    if typed.is_empty() {
+        return None;
+    }
+    let full = if typed.contains("://") {
+        typed.to_owned()
+    } else {
+        format!("http://{typed}")
+    };
+    let url = Url::parse(&full).ok()?;
+    let schemes = ["http", "https", "socks5", "socks5h", "socks4", "socks4a"];
+    (schemes.contains(&url.scheme())
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && matches!(url.path(), "" | "/")
+        && url.query().is_none()
+        && url.username().is_empty())
+    .then(|| full.trim_end_matches('/').to_owned())
 }
 
 /// `pattern` names `url`'s site (see the module's notes).
@@ -142,6 +181,15 @@ pub fn for_url(rules: &[SiteRule], exceptions: &[(String, u32)], url: &Url) -> A
                 .any(|(n, _)| n.eq_ignore_ascii_case(name))
             {
                 out.headers.push((name.clone(), value.clone()));
+            }
+        }
+        if out.proxy.is_none()
+            && let Some(proxy) = &rule.proxy
+        {
+            let trimmed = proxy.trim();
+            out.proxy = Some(trimmed.to_owned());
+            if !trimmed.is_empty() && (!rule.proxy_user.is_empty() || !rule.proxy_pass.is_empty()) {
+                out.proxy_login = Some((rule.proxy_user.clone(), rule.proxy_pass.clone()));
             }
         }
     }
@@ -408,5 +456,35 @@ mod tests {
             ("B".to_owned(), "x: y".to_owned()),
         ];
         assert_eq!(parse_headers(&headers_text(&h)), Ok(h));
+    }
+
+    #[test]
+    fn first_matching_rule_with_proxy_wins_and_keeps_login() {
+        let rules = [
+            SiteRule {
+                site: "dl.example.com".into(),
+                user_agent: "UA/1".into(),
+                ..Default::default()
+            },
+            SiteRule {
+                site: "*.example.com".into(),
+                proxy: Some("socks5://10.0.0.1:1080".into()),
+                proxy_user: "u".into(),
+                proxy_pass: "p".into(),
+                ..Default::default()
+            },
+            SiteRule {
+                site: "direct.example.org".into(),
+                proxy: Some(String::new()),
+                ..Default::default()
+            },
+        ];
+        assert!(rules[2].sets_anything());
+        let got = for_url(&rules, &[], &url("https://dl.example.com/a"));
+        assert_eq!(got.proxy.as_deref(), Some("socks5://10.0.0.1:1080"));
+        assert_eq!(got.proxy_login, Some(("u".into(), "p".into())));
+        let direct = for_url(&rules, &[], &url("https://direct.example.org/a"));
+        assert_eq!(direct.proxy.as_deref(), Some(""));
+        assert_eq!(direct.proxy_login, None);
     }
 }

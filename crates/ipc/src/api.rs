@@ -469,6 +469,20 @@ pub struct VideoLookupAnswer {
     /// None from an app older than the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<VideoNotice>,
+    /// Sound language tracks offered when the video has multiple dubbed tracks (#1961); empty
+    /// for single-language videos.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<VideoAudioTrack>,
+}
+
+/// One dubbed or original sound track in [`VideoLookupAnswer::audio_tracks`] (#1961).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct VideoAudioTrack {
+    pub code: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub original: bool,
 }
 
 /// A word in the browser's quality menu on what the look-up lacked (#852), in MDM's language.
@@ -526,6 +540,15 @@ pub struct VideoChoice {
     /// an app older than the field.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub compatible: bool,
+    /// Chosen sound language tag (`es`, `en`) when multiple dubs exist (#1961).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_lang: Option<String>,
+    /// Readable display name of `audio_lang`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_lang_name: Option<String>,
+    /// Whether this track is the video's original sound (only set when multiple tracks exist).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub audio_original: bool,
 }
 
 /// [`VideoLookupAnswer::state`]'s values, and [`VideoLookupAnswer::reason`]'s.

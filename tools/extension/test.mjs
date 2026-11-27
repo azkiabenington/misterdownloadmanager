@@ -3292,7 +3292,7 @@ function videoButton({ stored = {}, location, iframes, videos, subframe = false 
   assert.ok(fn("spot").includes("if (menuOpen && auto.v === video && auto.at) return auto.at;"), "spot: still while its menu is open");
   assert.equal(source.match(/innerHTML/g).length, 1, "markup only for the fixed parts");
   assert.ok(!/insertAdjacentHTML|outerHTML|setInterval/.test(source));
-  assert.ok(/send\(\{ type: "video-pick", token: l\.token, choice: i \}\)/.test(fn("pick")), "a pick: the token and the row's number");
+  assert.ok(/send\(\s*(?:audioLang\s*\?\s*\{\s*type: "video-pick", token: l\.token, choice: i, audioLang\s*\}\s*:\s*)?\{ type: "video-pick", token: l\.token, choice: i \}\s*|send\(msg\)/.test(fn("pick")), "a pick: the token, the row's number, and optional dubbed language");
   assert.equal(source.split('"video-lookup"').length, 2, "one lookup message");
   // #703: asked as the button shows, once it stayed a moment over the same video (previews the
   // pointer only crosses aren't), one per video for the page's life; a plain file never.
@@ -3515,6 +3515,7 @@ function videoButton({ stored = {}, location, iframes, videos, subframe = false 
     assert.equal(w.compactFor("auto", 680, 680, english, 14, true), true, "Automatic, a post's video in a feed: round, however big");
     assert.equal(w.compactFor("auto", 560, 315, english, 14, false), true, "Automatic, a small player: round");
     assert.equal(w.compactFor("auto", 900, 260, english, 14, false), true, "Automatic, a short wide strip: round");
+    assert.equal(w.compactFor("auto", 480, 854, english, 14, false), true, "Automatic, a portrait player: round");
     // The app's answer: Compact, Full (newer apps say it), else Automatic, which an older app's
     // compact: false is (its Full was the default, never chosen).
     const sizeMode = make(["sizeMode"], "sizeMode");
@@ -3648,6 +3649,23 @@ function videoButton({ stored = {}, location, iframes, videos, subframe = false 
     assert.ok(fn("fillFilters").includes("b.textContent = words;") && !fn("fillFilters").includes("innerHTML"), "chips: text only");
     assert.ok(fn("setFilter").includes('remember("videoFilters", all ? null : filter);'), "kept per site");
     assert.ok(fn("runItem").includes('if (b.dataset.filter !== undefined) return setFilter(b.dataset.filter, b.dataset.value || "");'), "a chip, clicked or by key");
+    assert.ok(fn("runItem").includes('if (b.dataset.lang !== undefined) return setAudioLang(b.dataset.lang);'), "a sound language chip, clicked or by key");
+    const langHelpers = make(["audioTrackOptions", "choiceLanguageText"], "{ audioTrackOptions, choiceLanguageText }");
+    assert.deepEqual(plain(langHelpers.audioTrackOptions({ state: "ready", choices: yt })), [], "single-language videos look unchanged (#1961)");
+    assert.equal(langHelpers.choiceLanguageText(yt[0], [], "", (k) => k), "");
+    const dubLook = {
+      state: "ready",
+      choices: yt,
+      audio_tracks: [
+        { code: "en", name: "English", original: true },
+        { code: "es", name: "Spanish", original: false },
+      ],
+    };
+    const tracks = plain(langHelpers.audioTrackOptions(dubLook));
+    assert.equal(tracks.length, 2);
+    assert.equal(langHelpers.choiceLanguageText(yt[0], tracks, "en", (k) => k), "English (video_original)");
+    assert.equal(langHelpers.choiceLanguageText(yt[0], tracks, "es", (k) => k), "Spanish");
+    assert.ok(fn("pick").includes("audioLang"), "video pick forwards chosen dubbed sound language (#1961)");
     ok("video.js: the menu's filters (#1735)");
   }
   // Which videos are a feed's (the Automatic size's round button there): the big sites' feeds and
@@ -3673,6 +3691,14 @@ function videoButton({ stored = {}, location, iframes, videos, subframe = false 
     assert.equal(feedOf("https://news.example/", { videos: 3 }), true, "a home page of many videos");
     assert.equal(feedOf("https://news.example/", { videos: 1 }), false, "a home page's one video");
     assert.equal(feedOf("https://news.example/article/1", { videos: 3 }), false, "an article's players");
+    for (const page of [
+      "https://www.douyin.com/",
+      "https://www.douyin.com/video/7692732464107719962",
+      "https://www.douyin.com/user/self?modal_id=7704568510928004170",
+    ]) {
+      assert.equal(feedOf(page), true, `Douyin overlays controls across its players (#1970): ${page}`);
+    }
+    assert.ok(fn("spot").includes("SETTLE_MS"), "spot: stops jumping corners once settled (#1970)");
     ok("video.js: a feed's videos get the round button by default (feedback 2026-11-23)");
   }
   ok("video.js: the qualities' menu follows a lookup one question at a time for a minute; rows as text, the user's own clicks and keys; its words, #703's early look-up, #741's moves");

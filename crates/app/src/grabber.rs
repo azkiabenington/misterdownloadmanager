@@ -24,7 +24,7 @@ use egui::{Pos2, Rect, Ui, pos2, vec2};
 use url::Url;
 
 use crate::dialogs::{Outcome, window};
-use crate::model::{Category, category_folder};
+use crate::model::{Category, download_folder};
 use crate::transfer::Imported;
 use crate::winui::{self, ButtonKind, LIGHT_BG, LIGHT_TEXT, fill_l as fill, r, text};
 
@@ -301,9 +301,10 @@ pub struct Grabber {
     /// "Hide images located on this web page" (#1781): ticked again by each list that brings
     /// such pictures, never remembered.
     pub hide_images: bool,
-    /// The default folders (Options → Save to), as category_folder reads them.
+    /// The default folders (Options → Save to), as download_folder reads them.
     downloads: PathBuf,
     dirs: Vec<(String, String)>,
+    one_folder: bool,
     /// Extract when done, and Delete archives after extracting, for a new package (Options).
     delete_default: bool,
     /// The package the box under the list edits.
@@ -333,12 +334,28 @@ impl Grabber {
             hide_images: true,
             downloads,
             dirs,
+            one_folder: false,
             delete_default,
             current: 0,
             editing: false,
             origins: Default::default(),
             categories: crate::model::categories_changed(),
         }
+    }
+
+    /// Use `one_folder` policy (#1973) while keeping saved per-category folders untouched.
+    pub fn with_one_folder(mut self, one: bool) -> Self {
+        self.one_folder = one;
+        self
+    }
+
+    /// Update the folder settings from Options (#1973) and refresh packages whose folder was not
+    /// edited by hand.
+    pub fn set_folder_policy(&mut self, dirs: Vec<(String, String)>, one_folder: bool) {
+        self.dirs = dirs;
+        self.one_folder = one_folder;
+        let all: Vec<usize> = (0..self.packages.len()).collect();
+        self.settle(&all);
     }
 
     /// More links, from `source` ("Links from the browser", a file's name): each in its
@@ -382,6 +399,8 @@ impl Grabber {
             let magnet = url.scheme() == "magnet";
             let name = mdm_engine::naming::sanitize(&if magnet {
                 magnet_name(&url)
+            } else if let Some(given) = d.file_name.as_deref() {
+                given.to_owned()
             } else {
                 mdm_engine::naming::file_name(None, &url)
             });
@@ -560,8 +579,8 @@ impl Grabber {
         for (k, s) in seen.into_iter().enumerate() {
             let Some(s) = s else { continue };
             let first = s.first.unwrap_or(Category::General);
-            let folder = if s.one {
-                category_folder(first, &self.downloads, &self.dirs)
+            let folder = if s.one || self.one_folder {
+                download_folder(first, &self.downloads, &self.dirs, self.one_folder)
                     .display()
                     .to_string()
             } else {
@@ -758,11 +777,13 @@ impl Grabber {
                     l.state = LinkState::Online;
                     l.page = info.web_page;
                     l.size = info.size;
-                    let named = mdm_engine::naming::sanitize(&info.file_name);
-                    if !named.is_empty() && named != l.name {
-                        l.category = category_of(l.magnet, &named);
-                        l.name = named;
-                        moved.push(l.pkg);
+                    if l.found.file_name.is_none() {
+                        let named = mdm_engine::naming::sanitize(&info.file_name);
+                        if !named.is_empty() && named != l.name {
+                            l.category = category_of(l.magnet, &named);
+                            l.name = named;
+                            moved.push(l.pkg);
+                        }
                     }
                 }
                 Err(state) => {
@@ -1659,6 +1680,7 @@ fn failed(e: &mdm_engine::Error, short: Option<&str>) -> LinkState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::category_folder;
 
     fn link(url: &str, referer: Option<&str>) -> Imported {
         Imported {
@@ -1830,6 +1852,45 @@ mod tests {
         // One kind of file: its category's folder.
         let various = picked.iter().find(|p| p.links[0].1 == "song.mp3").unwrap();
         assert_ne!(various.folder, PathBuf::new());
+    }
+
+    #[test]
+    fn ef2_filenames_set_grabber_names_and_categories_and_survive_checks() {
+        let ef2 = "<\r\nhttps://upos.example.org/1225296974-1-30112.m4s\r\n\
+                   filename: 01 - Title.mp4\r\n>\r\n\
+                   <\r\nhttps://upos.example.org/1225296974-1-30280.m4s\r\n\
+                   filename: 01 - Title.m4a\r\n>\r\n\
+                   <\r\nhttps://upos.example.org/plain.bin\r\n>\r\n";
+        let found = crate::transfer::import(ef2);
+        let mut g = grabber();
+        g.add(found, "list.ef2".into(), |_| false);
+        assert_eq!(g.links[0].name, "01 - Title.mp4");
+        assert_eq!(g.links[0].category(), Category::Video);
+        assert_eq!(g.links[1].name, "01 - Title.m4a");
+        assert_eq!(g.links[1].category(), Category::Music);
+        assert_eq!(g.links[2].name, "plain.bin");
+        // Link checking updates size/state, overwrites URL-named links, and leaves filename: intact.
+        for (i, url, _) in g.to_check() {
+            let slot: Check = Default::default();
+            *slot.lock().unwrap() = Some(Ok(mdm_engine::ProbeInfo {
+                final_url: url,
+                size: Some(1234),
+                file_name: if i == 2 {
+                    "server-name.zip".into()
+                } else {
+                    "1225296974-1-30112.m4s".into()
+                },
+                server: None,
+                web_page: false,
+            }));
+            g.checking(i, slot);
+        }
+        g.take_answers();
+        assert_eq!(g.links[0].name, "01 - Title.mp4");
+        assert_eq!(g.links[0].size, Some(1234));
+        assert_eq!(g.links[1].name, "01 - Title.m4a");
+        assert_eq!(g.links[2].name, "server-name.zip");
+        assert_eq!(g.links[2].category(), Category::Compressed);
     }
 
     #[test]
@@ -2605,5 +2666,34 @@ mod tests {
         shown.dedup();
         listed.sort();
         assert_eq!(shown, listed);
+    }
+
+    #[test]
+    fn one_folder_puts_all_packages_in_default_downloads() {
+        let dl = PathBuf::from("D:\\dl");
+        let mut g = Grabber::new(
+            dl.clone(),
+            vec![("Video".into(), "D:\\Movies".into())],
+            true,
+            false,
+        )
+        .with_one_folder(true);
+        let item = |url: &str| Imported {
+            url: url.into(),
+            ..Default::default()
+        };
+        g.add(
+            vec![
+                item("https://a.test/clip.mp4"),
+                item("https://a.test/archive.zip"),
+            ],
+            String::new(),
+            |_| false,
+        );
+        assert_eq!(g.packages.len(), 1);
+        assert_eq!(g.packages[0].folder, dl.display().to_string());
+        // Turning one_folder off restores mixed/per-category behavior without mutating dirs.
+        g.set_folder_policy(vec![("Video".into(), "D:\\Movies".into())], false);
+        assert_eq!(g.packages[0].folder, "");
     }
 }

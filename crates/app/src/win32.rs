@@ -1477,6 +1477,25 @@ unsafe fn drawn_frame_edges(hwnd: HWND, kind: Drawn) -> [i32; 4] {
     }
 }
 
+/// Reveal our hidden window `window` minimized on the taskbar without taking focus (#1966).
+pub fn show_minimized_on(window: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+    if window == 0 {
+        return false;
+    }
+    // SAFETY: our own window handle from thin_frame_on / find_own_window.
+    unsafe { ShowWindow(window as HWND, SW_SHOWMINNOACTIVE) };
+    true
+}
+
+/// Reveal our hidden window titled `title` minimized on the taskbar without taking focus (#1966).
+pub fn show_minimized(title: &str) -> bool {
+    let Some(h) = find_own_window(title) else {
+        return false;
+    };
+    show_minimized_on(h as isize)
+}
+
 /// Minimize our window `hwnd` as its title bar's own Minimize does: by the system's command
 /// (WM_SYSCOMMAND), which a window framed by [`caption_less`] animates (#874), where winit
 /// minimizes it at once.

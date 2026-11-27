@@ -8,12 +8,13 @@
 //! HTTPS trackers fail with [`NO_ROOTS`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use sha2::{Digest, Sha256};
 
 /// Why a secure connection failed on a system without certificates: the error its handshake
 /// gives, in English (the command line and the event log); the interfaces word it themselves.
@@ -111,6 +112,59 @@ fn configure_with(
     }
 }
 
+/// Configure HTTP download/probe TLS: validates server certificates with the platform verifier +
+/// Mozilla roots + `extra_roots`, inspects any failed leaf certificate so the UI can explain why
+/// it was refused and display its SHA-256 fingerprint, and bypasses refusal ONLY for an exact
+/// `(host, port, sha256)` entry in `trusted` (#1964). Never disables verification globally.
+pub(crate) fn configure_download(
+    builder: reqwest::ClientBuilder,
+    extra_roots: &[Vec<u8>],
+    trusted: &[TrustedCert],
+    port: Arc<AtomicU16>,
+) -> reqwest::ClientBuilder {
+    if !system_has_roots() && extra_roots.is_empty() {
+        return builder.tls_backend_preconfigured(no_roots_config());
+    }
+    let provider = provider();
+    let Ok(inner) = build_platform_verifier(extra_roots, &provider) else {
+        return builder.tls_backend_preconfigured(no_roots_config());
+    };
+    let verifier = Arc::new(InspectingVerifier {
+        inner,
+        trusted: trusted.to_vec(),
+        port,
+    });
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the default protocol versions are supported")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    builder.tls_backend_preconfigured(tls)
+}
+
+fn build_platform_verifier(
+    extra_roots: &[Vec<u8>],
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    let mut extra: Vec<CertificateDer<'static>> = mozilla_roots().collect();
+    extra.extend(extra_roots.iter().map(|d| CertificateDer::from(d.clone())));
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Arc::new(
+            rustls_platform_verifier::Verifier::new_with_extra_roots(extra, provider.clone())?,
+        ))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = extra;
+        Ok(Arc::new(rustls_platform_verifier::Verifier::new(
+            provider.clone(),
+        )?))
+    }
+}
+
 /// A client configuration for a system without certificates: every server is refused.
 pub(crate) fn no_roots_config() -> rustls::ClientConfig {
     let provider = provider();
@@ -172,29 +226,336 @@ impl std::fmt::Display for CertProblem {
     }
 }
 
+/// Normalize a host string (`DNS` name, IPv4, or `[IPv6]`) for allowlist matching.
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_matches(['[', ']']).to_ascii_lowercase()
+}
+
+/// Format a SHA-256 digest as colon-separated uppercase hex (`AA:BB:...`).
+pub fn format_sha256(bytes: &[u8; 32]) -> String {
+    let hex = hex::encode_upper(bytes);
+    hex.as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Parse a SHA-256 hex digest (with or without colons/spaces/hyphens).
+pub fn parse_sha256_hex(s: &str) -> Option<[u8; 32]> {
+    let clean: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    let bytes = hex::decode(&clean).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Format a Unix timestamp in seconds as `YYYY-MM-DD HH:MM UTC`.
+pub fn format_utc_date(ts: i64) -> String {
+    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(ts) else {
+        return ts.to_string();
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02} UTC",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute()
+    )
+}
+
+/// A server certificate the user explicitly chose to trust for one `(host, port, sha256)` (#1964).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrustedCert {
+    pub host: String,
+    pub port: u16,
+    pub sha256: [u8; 32],
+}
+
+impl TrustedCert {
+    pub fn new(host: &str, port: u16, sha256: [u8; 32]) -> Self {
+        TrustedCert {
+            host: normalize_host(host),
+            port,
+            sha256,
+        }
+    }
+
+    pub fn matches(&self, host: &str, port: u16, sha256: &[u8; 32]) -> bool {
+        self.port == port
+            && self.sha256 == *sha256
+            && normalize_host(&self.host) == normalize_host(host)
+    }
+
+    pub fn fingerprint_hex(&self) -> String {
+        format_sha256(&self.sha256)
+    }
+}
+
+/// Why a server's certificate was refused, along with identity and leaf certificate metadata (#1964).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertDetails {
+    pub problem: CertProblem,
+    pub host: String,
+    pub port: u16,
+    pub sha256: Option<[u8; 32]>,
+    pub expired_at: Option<i64>,
+    pub not_before: Option<i64>,
+    pub self_signed: bool,
+    pub cert_names: Vec<String>,
+}
+
+impl From<CertProblem> for CertDetails {
+    fn from(problem: CertProblem) -> Self {
+        CertDetails {
+            problem,
+            host: String::new(),
+            port: 443,
+            sha256: None,
+            expired_at: None,
+            not_before: None,
+            self_signed: false,
+            cert_names: Vec::new(),
+        }
+    }
+}
+
+impl CertDetails {
+    /// Formatted `host:port` (bracketed if IPv6).
+    pub fn server_label(&self) -> String {
+        if self.host.is_empty() {
+            String::new()
+        } else if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// Colon-separated uppercase SHA-256 fingerprint, when known.
+    pub fn fingerprint(&self) -> Option<String> {
+        self.sha256.as_ref().map(format_sha256)
+    }
+}
+
+impl std::fmt::Display for CertDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.problem, self.self_signed) {
+            (CertProblem::Untrusted, true) => {
+                f.write_str("the server's certificate is self-signed")?;
+            }
+            (CertProblem::Untrusted, false) if !self.host.is_empty() => {
+                f.write_str("the server's certificate is from an untrusted issuer")?;
+            }
+            _ => write!(f, "{}", self.problem)?,
+        }
+        match self.problem {
+            CertProblem::Expired => {
+                if let Some(ts) = self.expired_at {
+                    write!(f, " (expired {})", format_utc_date(ts))?;
+                }
+            }
+            CertProblem::NotYetValid => {
+                if let Some(ts) = self.not_before {
+                    write!(f, " (valid from {})", format_utc_date(ts))?;
+                }
+            }
+            CertProblem::WrongName if !self.cert_names.is_empty() => {
+                write!(f, " (certificate is for {})", self.cert_names.join(", "))?;
+            }
+            _ => {}
+        }
+        if !self.host.is_empty() {
+            write!(f, "; server: {}", self.server_label())?;
+        }
+        if let Some(fp) = self.fingerprint() {
+            write!(f, "; SHA-256: {fp}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `e` (or one of its causes) is a server's certificate refused by the verifier, with any
+/// captured server/leaf metadata (#1964).
+pub fn certificate_details(e: &(dyn std::error::Error + 'static)) -> Option<CertDetails> {
+    if let Some(rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other))) =
+        e.downcast_ref::<rustls::Error>()
+        && let Some(refused) = other.0.downcast_ref::<RefusedCert>()
+    {
+        return Some(refused.details.clone());
+    }
+    if let Some(problem) = cert_problem_here(e) {
+        return Some(CertDetails::from(problem));
+    }
+    let wrapped = e
+        .downcast_ref::<std::io::Error>()
+        .and_then(|io| io.get_ref())
+        .and_then(|inner| certificate_details(inner));
+    wrapped.or_else(|| e.source().and_then(certificate_details))
+}
+
+fn cert_problem_here(e: &(dyn std::error::Error + 'static)) -> Option<CertProblem> {
+    use rustls::CertificateError as C;
+    let rustls::Error::InvalidCertificate(c) = e.downcast_ref::<rustls::Error>()? else {
+        return None;
+    };
+    Some(match c {
+        C::Expired | C::ExpiredContext { .. } => CertProblem::Expired,
+        C::NotValidYet | C::NotValidYetContext { .. } => CertProblem::NotYetValid,
+        C::UnknownIssuer => CertProblem::Untrusted,
+        C::NotValidForName | C::NotValidForNameContext { .. } => CertProblem::WrongName,
+        C::Revoked => CertProblem::Revoked,
+        C::InvalidPurpose | C::InvalidPurposeContext { .. } => CertProblem::NotForWebsites,
+        C::Other(other) => {
+            if let Some(refused) = other.0.downcast_ref::<RefusedCert>() {
+                refused.details.problem
+            } else {
+                of_platform(&other.to_string())
+            }
+        }
+        _ => CertProblem::Other,
+    })
+}
+
 /// Whether `e` (or one of its causes) is a server's certificate refused by the verifier, and
 /// why. An `io::Error` hides the error it wraps from `source()` (it gives that error's own
 /// source): it is looked into as well.
 pub fn certificate_problem(e: &(dyn std::error::Error + 'static)) -> Option<CertProblem> {
-    use rustls::CertificateError as C;
-    if let Some(rustls::Error::InvalidCertificate(c)) = e.downcast_ref::<rustls::Error>() {
-        return Some(match c {
-            C::Expired | C::ExpiredContext { .. } => CertProblem::Expired,
-            C::NotValidYet | C::NotValidYetContext { .. } => CertProblem::NotYetValid,
-            C::UnknownIssuer => CertProblem::Untrusted,
-            C::NotValidForName | C::NotValidForNameContext { .. } => CertProblem::WrongName,
-            C::Revoked => CertProblem::Revoked,
-            C::InvalidPurpose | C::InvalidPurposeContext { .. } => CertProblem::NotForWebsites,
-            C::Other(other) => of_platform(&other.to_string()),
-            _ => CertProblem::Other,
-        });
+    certificate_details(e).map(|d| d.problem)
+}
+
+#[derive(Debug)]
+struct RefusedCert {
+    details: CertDetails,
+}
+
+impl std::fmt::Display for RefusedCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.details)
     }
-    // What an io::Error wraps (hyper's connector wraps one io::Error in another).
-    let wrapped = e
-        .downcast_ref::<std::io::Error>()
-        .and_then(|io| io.get_ref())
-        .and_then(|inner| certificate_problem(inner));
-    wrapped.or_else(|| e.source().and_then(certificate_problem))
+}
+
+impl std::error::Error for RefusedCert {}
+
+fn inspect_failure(der: &[u8], err: &rustls::Error, host: &str, port: u16) -> CertDetails {
+    let problem = cert_problem_here(err).unwrap_or(CertProblem::Other);
+    let sha256: [u8; 32] = Sha256::digest(der).into();
+    let (expired_at, not_before, self_signed, cert_names) = parse_leaf_meta(der);
+    CertDetails {
+        problem,
+        host: normalize_host(host),
+        port,
+        sha256: Some(sha256),
+        expired_at,
+        not_before,
+        self_signed,
+        cert_names,
+    }
+}
+
+fn push_name(names: &mut Vec<String>, name: String) {
+    if !name.is_empty() && !names.iter().any(|n| n == &name) && names.len() < 8 {
+        names.push(name);
+    }
+}
+
+fn parse_leaf_meta(der: &[u8]) -> (Option<i64>, Option<i64>, bool, Vec<String>) {
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
+        return (None, None, false, Vec::new());
+    };
+    let not_before = Some(cert.validity.not_before.timestamp());
+    let expired_at = Some(cert.validity.not_after.timestamp());
+    let self_signed = cert.subject() == cert.issuer();
+    let mut names = Vec::new();
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for gn in &san.value.general_names {
+            match gn {
+                x509_parser::extensions::GeneralName::DNSName(d) => {
+                    push_name(&mut names, (*d).to_owned())
+                }
+                x509_parser::extensions::GeneralName::IPAddress(bytes) => {
+                    if let Ok(b4) = <[u8; 4]>::try_from(*bytes) {
+                        push_name(&mut names, std::net::Ipv4Addr::from(b4).to_string());
+                    } else if let Ok(b16) = <[u8; 16]>::try_from(*bytes) {
+                        push_name(&mut names, std::net::Ipv6Addr::from(b16).to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if names.is_empty() {
+        for cn in cert.subject().iter_common_name() {
+            if let Ok(s) = cn.as_str() {
+                push_name(&mut names, s.to_owned());
+            }
+        }
+    }
+    (expired_at, not_before, self_signed, names)
+}
+
+#[derive(Debug)]
+struct InspectingVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    trusted: Vec<TrustedCert>,
+    port: Arc<AtomicU16>,
+}
+
+impl ServerCertVerifier for InspectingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let host = server_name.to_str();
+                let port = self.port.load(Ordering::Relaxed);
+                let details = inspect_failure(end_entity.as_ref(), &err, &host, port);
+                if let Some(fp) = details.sha256.as_ref()
+                    && self.trusted.iter().any(|t| t.matches(&host, port, fp))
+                {
+                    return Ok(ServerCertVerified::assertion());
+                }
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Other(rustls::OtherError(Arc::new(RefusedCert {
+                        details,
+                    }))),
+                ))
+            }
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// The platform verifier's own words for what rustls has no variant for (`CertificateError::Other`).
@@ -354,7 +715,7 @@ mod tests {
             assert_eq!(certificate_problem(&e), Some(want), "{cert:?}: {e:?}");
             let e = crate::Error::from(e);
             assert!(
-                matches!(e, crate::Error::Certificate(p) if p == want),
+                matches!(e, crate::Error::Certificate(ref d) if d.problem == want),
                 "{cert:?}: {e:?}"
             );
         }
@@ -571,5 +932,117 @@ mod tests {
         ));
         assert!(!is_no_roots(&e));
         assert!(is_no_roots(&std::io::Error::other(refused())));
+    }
+
+    #[tokio::test]
+    async fn cert_override_allows_exact_host_port_fingerprint_only() {
+        use mdm_labserver::Cert;
+        for cert in [Cert::SelfSigned, Cert::Expired, Cert::WrongName] {
+            let lab = LabServer::start(Config {
+                tls: true,
+                cert,
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+            let port = lab.addr().port();
+            let url = reqwest::Url::parse(&format!("https://localhost:{port}/gen/16K")).unwrap();
+            let extra_roots: Vec<Vec<u8>> = lab.ca_der().into_iter().collect();
+
+            // Rejected without override, with full leaf certificate metadata & fingerprint.
+            let opts = crate::Options {
+                extra_roots: extra_roots.clone(),
+                ..Default::default()
+            };
+            let e = crate::http_client(&opts, &url)
+                .unwrap()
+                .get(url.as_str())
+                .send()
+                .await
+                .unwrap_err();
+            let err = crate::Error::from(e);
+            let crate::Error::Certificate(details) = err else {
+                panic!("{cert:?}: expected Error::Certificate, got {err:?}");
+            };
+            assert_eq!(details.host, "localhost");
+            assert_eq!(details.port, port);
+            let fp = details.sha256.expect("fingerprint recorded");
+            match cert {
+                Cert::SelfSigned => {
+                    assert_eq!(details.problem, CertProblem::Untrusted);
+                    assert!(details.self_signed);
+                }
+                Cert::Expired => {
+                    assert_eq!(details.problem, CertProblem::Expired);
+                    assert!(details.expired_at.is_some());
+                }
+                Cert::WrongName => {
+                    assert_eq!(details.problem, CertProblem::WrongName);
+                    assert!(!details.cert_names.is_empty());
+                }
+                _ => {}
+            }
+
+            // Different port -> still rejected.
+            let wrong_port = crate::Options {
+                extra_roots: extra_roots.clone(),
+                trusted_certs: vec![TrustedCert::new("localhost", port.saturating_add(1), fp)],
+                ..Default::default()
+            };
+            let res = crate::http_client(&wrong_port, &url)
+                .unwrap()
+                .get(url.as_str())
+                .send()
+                .await;
+            assert!(res.is_err(), "{cert:?}: wrong port must still fail");
+
+            // Different host -> still rejected.
+            let wrong_host = crate::Options {
+                extra_roots: extra_roots.clone(),
+                trusted_certs: vec![TrustedCert::new("127.0.0.1", port, fp)],
+                ..Default::default()
+            };
+            let res = crate::http_client(&wrong_host, &url)
+                .unwrap()
+                .get(url.as_str())
+                .send()
+                .await;
+            assert!(res.is_err(), "{cert:?}: wrong host must still fail");
+
+            // Different fingerprint (certificate changed) -> still rejected!
+            let mut other_fp = fp;
+            other_fp[0] ^= 0xff;
+            let wrong_fp = crate::Options {
+                extra_roots: extra_roots.clone(),
+                trusted_certs: vec![TrustedCert::new("localhost", port, other_fp)],
+                ..Default::default()
+            };
+            let res = crate::http_client(&wrong_fp, &url)
+                .unwrap()
+                .get(url.as_str())
+                .send()
+                .await;
+            assert!(
+                res.is_err(),
+                "{cert:?}: changed fingerprint must still fail"
+            );
+
+            // Exact (host, port, sha256) -> succeeds!
+            let trusted = crate::Options {
+                extra_roots,
+                trusted_certs: vec![TrustedCert::new("LOCALHOST", port, fp)],
+                ..Default::default()
+            };
+            let body = crate::http_client(&trusted, &url)
+                .unwrap()
+                .get(url.as_str())
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(body.len(), 16 * 1024);
+        }
     }
 }

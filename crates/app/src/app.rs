@@ -1178,6 +1178,13 @@ impl RenameCheck {
     }
 }
 
+/// Which interactive flow triggered an HTTPS certificate prompt (#1964).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertTarget {
+    Item(u64),
+    FileInfo(dialogs::Nth),
+}
+
 /// The status strip's height, under the list and the Categories pane.
 const STRIP_H: f32 = 22.0;
 
@@ -1699,6 +1706,13 @@ pub struct App {
     confirm_queue_delete: Option<(usize, dialogs::Confirm)>,
     /// Redownload, asking first: the download and the question.
     confirm_redownload: Option<(u64, dialogs::Confirm)>,
+    /// HTTPS server certificates trusted for this session only ("Continue once", #1964).
+    session_trusted_certs: Vec<mdm_engine::TrustedCert>,
+    /// Downloads started interactively (`show = true`), before `ProgressMode` hides UI (#1964).
+    interactive_starts: std::collections::HashSet<u64>,
+    /// Active HTTPS certificate warning prompt and any waiting behind it (#1964).
+    cert_prompt: Option<(CertTarget, dialogs::CertPrompt)>,
+    cert_prompts_waiting: std::collections::VecDeque<(CertTarget, dialogs::CertPrompt)>,
     /// A duplicate address asking what to do: the download already there, what was being added.
     duplicate: Option<(u64, Pending, dialogs::Duplicate)>,
     /// Duplicates that came while one was being asked about, next in turn.
@@ -2462,6 +2476,10 @@ impl App {
             columns_dialog: None,
             confirm_queue_delete: None,
             confirm_redownload: None,
+            session_trusted_certs: Vec::new(),
+            interactive_starts: Default::default(),
+            cert_prompt: None,
+            cert_prompts_waiting: Default::default(),
             duplicate: None,
             duplicates_waiting: Default::default(),
             duplicate_cleared: false,
@@ -2502,6 +2520,65 @@ impl App {
             clock_day: None,
             wake: Default::default(),
             commands,
+        }
+    }
+
+    /// Certificates trusted for requests: persisted `settings.trusted_certs`, plus
+    /// session-only `"Continue once"` entries when `allow_session` is true (#1964).
+    fn effective_trusted_certs(&self, allow_session: bool) -> Vec<mdm_engine::TrustedCert> {
+        let mut out = self.settings.engine_trusted_certs();
+        if allow_session {
+            out.extend(self.session_trusted_certs.iter().cloned());
+        }
+        out
+    }
+
+    fn queue_cert_prompt(&mut self, target: CertTarget, details: mdm_engine::CertDetails) {
+        if self.cert_prompt.as_ref().is_some_and(|(t, _)| *t == target)
+            || self.cert_prompts_waiting.iter().any(|(t, _)| *t == target)
+        {
+            return;
+        }
+        let prompt = dialogs::CertPrompt::new(details);
+        if self.cert_prompt.is_none() {
+            self.cert_prompt = Some((target, prompt));
+        } else {
+            self.cert_prompts_waiting.push_back((target, prompt));
+        }
+    }
+
+    fn apply_cert_choice(
+        &mut self,
+        target: CertTarget,
+        details: &mdm_engine::CertDetails,
+        choice: dialogs::CertChoice,
+        ctx: &egui::Context,
+    ) {
+        let Some(fp) = details.sha256 else { return };
+        match choice {
+            dialogs::CertChoice::Once => {
+                let entry = mdm_engine::TrustedCert::new(&details.host, details.port, fp);
+                self.session_trusted_certs
+                    .retain(|e| !(e.port == entry.port && e.host == entry.host));
+                self.session_trusted_certs.push(entry);
+            }
+            dialogs::CertChoice::Always => {
+                let reason = crate::errors::certificate_reason(details);
+                self.settings.trust_cert(details, reason, unix_now());
+                self.session_trusted_certs.retain(|e| {
+                    !(e.port == details.port && e.host.eq_ignore_ascii_case(&details.host))
+                });
+                self.dirty = true;
+            }
+        }
+        match target {
+            CertTarget::Item(id) => self.start(id, true),
+            CertTarget::FileInfo(nth) => {
+                let trusted = self.effective_trusted_certs(true);
+                if let Some(fi) = self.file_infos.iter_mut().find(|f| f.nth == nth) {
+                    fi.retry_with_trusted(trusted, ctx);
+                }
+            }
         }
     }
 
@@ -3042,9 +3119,8 @@ impl App {
                 }
             } else if !live {
                 self.start(id, true);
-            } else if self.settings.show_progress && !self.progress.iter().any(|p| p.id == id) {
-                self.progress
-                    .push(Progress::new(id, self.settings.show_complete));
+            } else {
+                self.push_started_progress(id);
             }
         } else {
             // Later: paused, its data kept for the queue to resume.
@@ -3752,7 +3828,7 @@ impl App {
                 // Downloads, whose path names the user.
                 let dir = self
                     .settings
-                    .category_dir(Category::General, &self.downloads)
+                    .download_dir(Category::General, &self.downloads)
                     .join("Big Buck Bunny");
                 self.shown_existing = Some(crate::dialogs::ExistingFiles::new(&[
                     dir.join("big_buck_bunny_1080p.mkv"),
@@ -3787,7 +3863,7 @@ impl App {
             "gallery" => {
                 let dir = self
                     .settings
-                    .category_dir(Category::General, &self.downloads);
+                    .download_dir(Category::General, &self.downloads);
                 self.gallery_dlg = Some(crate::gallerydlg::GalleryDialog::new(
                     dir,
                     "https://commons.wikimedia.org/wiki/Category:Sunsets",
@@ -4147,7 +4223,10 @@ impl App {
         let torrent = |u: &url::Url| {
             crate::torrents::is_torrent_url(u, cmd.name.as_deref(), cmd.mime.as_deref())
         };
-        if !cmd.silent && (torrent(&url) || final_url.as_ref().is_some_and(torrent)) {
+        if !cmd.silent
+            && !self.settings.torrent_links_as_file
+            && (torrent(&url) || final_url.as_ref().is_some_and(torrent))
+        {
             let parts = self.request_parts(&url, None, &cmd, crate::debrid::browser_started(&cmd));
             self.show_for_dialog(ctx);
             self.open_torrent_dialog_with(
@@ -4201,7 +4280,7 @@ impl App {
                 .dir
                 .clone()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| self.settings.category_dir(category, &self.downloads));
+                .unwrap_or_else(|| self.settings.download_dir(category, &self.downloads));
             // Its name as given, numbered on as it starts if it is taken then (#743): the window
             // doesn't wait for the folder, and a duplicate overwritten just before leaves its name
             // to it once its files are gone (`naming::clear`).
@@ -4278,9 +4357,22 @@ impl App {
         // Options, else the automatic one (the default browser's, #668).
         let own = self.settings.own_user_agent();
         let given = context.user_agent.as_deref().or(own);
+        let proxy = match site.proxy.as_deref() {
+            Some("") => mdm_engine::Proxy::None,
+            Some(typed) => match mdm_ipc::siterules::proxy_url(typed) {
+                Some(url) => mdm_engine::Proxy::Manual {
+                    url,
+                    login: site.proxy_login.clone(),
+                    http: true,
+                    https: true,
+                },
+                None => self.settings.proxy_for(context),
+            },
+            None => self.settings.proxy_for(context),
+        };
         let mut opts = Options {
             max_connections: self.settings.connections_for(url),
-            proxy: self.settings.proxy_for(context),
+            proxy,
             dns: self.settings.dns(),
             route: self.route.clone(),
             // Through a debrid account when one takes this host (#44).
@@ -4335,6 +4427,7 @@ impl App {
                 .and_then(|p| url::Url::parse(p).ok()),
             // A site rule: the way a browser connects from the first request (#1778).
             browser_first: site.browser_like,
+            trusted_certs: self.effective_trusted_certs(true),
             ..Options::default()
         };
         // A site rule's User-Agent is the user's choice for that site, above the browser's and
@@ -4524,9 +4617,25 @@ impl App {
     }
 
     /// Start or resume a download; `show` opens its progress dialog (IDM's default), unless
-    /// Options → Downloads → Customize "Download progress" dialog turned it off (#1041).
+    /// Options → Downloads → Customize "Download progress" dialog turned it off (#1041) or set it
+    /// to open minimized (#1966).
+    fn push_started_progress(&mut self, id: u64) {
+        if self.settings.show_progress.shown() && !self.progress.iter().any(|p| p.id == id) {
+            self.progress.push(
+                Progress::new(id, self.settings.show_complete)
+                    .minimized(self.settings.show_progress.minimized()),
+            );
+        }
+    }
+
     fn start(&mut self, id: u64, show: bool) {
-        let show = show && self.settings.show_progress;
+        let interactive = show;
+        if interactive {
+            self.interactive_starts.insert(id);
+        } else {
+            self.interactive_starts.remove(&id);
+        }
+        let show = show && self.settings.show_progress.shown();
         self.stopped_by_hand.remove(&id);
         // Queues never start one whose saving failed (`member_of`): this is the user's start.
         self.saved_by_hand.remove(&id);
@@ -4616,6 +4725,7 @@ impl App {
             mut headers,
             mut opts,
         } = self.request_parts(&url, login.as_ref(), &context, direct);
+        opts.trusted_certs = self.effective_trusted_certs(interactive);
         // Its own settings, from its Properties (#1778): above the site rules' and Options'.
         if let Some(own) = self
             .items
@@ -4714,9 +4824,8 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
-        if show && !self.progress.iter().any(|p| p.id == id) {
-            self.progress
-                .push(Progress::new(id, self.settings.show_complete));
+        if show {
+            self.push_started_progress(id);
         }
     }
 
@@ -4850,6 +4959,7 @@ impl App {
     fn stop(&mut self, id: u64) {
         // A video waiting for its place doesn't start.
         self.video_places.unwait(id);
+        self.interactive_starts.remove(&id);
         self.stop_healing(id);
         if let Some(l) = self.item(id).and_then(|i| i.live.as_ref()) {
             l.dl.cancel();
@@ -6234,6 +6344,7 @@ impl App {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.downloads.hash(&mut h);
         self.settings.torrent_keep_sharing.hash(&mut h);
+        self.settings.one_folder.hash(&mut h);
         let mut cat_dirs: Vec<_> = self.settings.category_dirs.iter().collect();
         cat_dirs.sort_unstable();
         cat_dirs.hash(&mut h);
@@ -6559,9 +6670,9 @@ impl App {
     /// to is the Video category's folder, the Music category's while a sound-only choice is
     /// chosen (#611; not when the user deleted Music).
     fn video_dialog(&self, page: Option<(&str, mdm_ipc::Command)>) -> crate::videodlg::VideoDialog {
-        let dir = self.settings.category_dir(Category::Video, &self.downloads);
+        let dir = self.settings.download_dir(Category::Video, &self.downloads);
         let music = (!Category::Music.deleted())
-            .then(|| self.settings.category_dir(Category::Music, &self.downloads));
+            .then(|| self.settings.download_dir(Category::Music, &self.downloads));
         match page {
             Some((page, cmd)) => crate::videodlg::VideoDialog::for_page(dir, page, cmd),
             None => crate::videodlg::VideoDialog::new(dir),
@@ -6569,6 +6680,8 @@ impl App {
         .with_subs(self.settings.video_subs.clone())
         .with_chapters(self.settings.video_chapters)
         .with_split_chapters(self.settings.video_split_chapters)
+        .with_audio_cover(self.settings.video_audio_cover)
+        .with_audio_lang(self.settings.video_audio_lang.clone())
         .with_music_folder(music)
     }
 
@@ -6669,7 +6782,14 @@ impl App {
             else {
                 return VideoLookupAnswer::failed(lookup::NO_YTDLP, None);
             };
-            return self.lookups.start(ask, cmd, tool.exe, self.rt.clone(), now);
+            return self.lookups.start_with_lang(
+                ask,
+                cmd,
+                tool.exe,
+                self.rt.clone(),
+                now,
+                &self.settings.video_audio_lang,
+            );
         }
         if let Some(token) = &cmd.video_poll {
             return self.lookups.poll(token, now);
@@ -6677,10 +6797,10 @@ impl App {
         let Some(pick) = &cmd.video_pick else {
             return VideoLookupAnswer::of(lookup::USE_WINDOW);
         };
-        let folder = self.settings.category_dir(Category::Video, &self.downloads);
+        let folder = self.settings.download_dir(Category::Video, &self.downloads);
         // A sound-only choice saves in Music, as in the Download video window (#611).
         let music = (!Category::Music.deleted())
-            .then(|| self.settings.category_dir(Category::Music, &self.downloads));
+            .then(|| self.settings.download_dir(Category::Music, &self.downloads));
         let start_now = !self.settings.only_add_to_queue;
         let add = self.lookups.pick(pick, cmd.private, now).and_then(|p| {
             crate::videolookup::video_add(
@@ -6901,9 +7021,8 @@ impl App {
             self.started_with.insert(id, tool.version.clone());
         }
         self.dirty = true;
-        if show && !self.progress.iter().any(|p| p.id == id) {
-            self.progress
-                .push(Progress::new(id, self.settings.show_complete));
+        if show {
+            self.push_started_progress(id);
         }
     }
 
@@ -7014,9 +7133,8 @@ impl App {
             self.started_with.insert(id, tool.version.clone());
         }
         self.dirty = true;
-        if show && !self.progress.iter().any(|p| p.id == id) {
-            self.progress
-                .push(Progress::new(id, self.settings.show_complete));
+        if show {
+            self.push_started_progress(id);
         }
     }
 
@@ -7139,7 +7257,7 @@ impl App {
         {
             let dir = self
                 .settings
-                .category_dir(Category::Torrents, &self.downloads);
+                .download_dir(Category::Torrents, &self.downloads);
             self.add_remote_torrent(magnet, dir, Category::Torrents, true, None, None, None);
             self.show_window(ctx);
             return;
@@ -7159,16 +7277,19 @@ impl App {
             }
             return;
         }
-        self.torrent_dlg = Some(crate::torrentdlg::TorrentDialog::new(
-            source,
-            remote,
-            self.torrent_host.clone(),
-            self.session_hashes(),
-            self.downloads.clone(),
-            self.settings.category_dirs.clone(),
-            &self.rt,
-            ctx,
-        ));
+        self.torrent_dlg = Some(
+            crate::torrentdlg::TorrentDialog::new(
+                source,
+                remote,
+                self.torrent_host.clone(),
+                self.session_hashes(),
+                self.downloads.clone(),
+                self.settings.category_dirs.clone(),
+                &self.rt,
+                ctx,
+            )
+            .with_one_folder(self.settings.one_folder),
+        );
     }
 
     /// The debrid account torrents go to (#44): Options → Accounts' "Torrents and magnet links
@@ -7294,9 +7415,8 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
-        if show && !self.progress.iter().any(|p| p.id == id) {
-            self.progress
-                .push(Progress::new(id, self.settings.show_complete));
+        if show {
+            self.push_started_progress(id);
         }
     }
 
@@ -7350,9 +7470,8 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
-        if show && !self.progress.iter().any(|p| p.id == id) {
-            self.progress
-                .push(Progress::new(id, self.settings.show_complete));
+        if show {
+            self.push_started_progress(id);
         }
     }
     /// Add torrent → Download Now / Later. Through the debrid account when torrents go there
@@ -7428,10 +7547,10 @@ impl App {
             );
             return None;
         }
-        // The public tracker list's trackers (#1776), as last fetched (it isn't waited for), in
-        // the .torrent kept for it: never in a private torrent's (BEP 27). With no list yet, it
-        // gets the list once one comes (`public_list_to_torrents`).
-        let (kept, public, public_list) = match self
+        // The public tracker list's trackers (#1776) plus custom trackers (#1959), as last
+        // fetched (never in a private torrent's, BEP 27). With no public list yet, it gets the
+        // public list once one comes (`public_list_to_torrents`).
+        let (stamp, public_list_urls) = match self
             .settings
             .torrent_public_trackers
             .then(|| {
@@ -7440,11 +7559,20 @@ impl App {
             })
             .flatten()
         {
-            Some((stamp, list)) => match crate::torrents::with_public_list(&meta.torrent, &list) {
+            Some((stamp, list)) => (stamp, list),
+            None => (0, Vec::new()),
+        };
+        let combined_trackers = mdm_torrent::public_trackers::combine(
+            &self.settings.torrent_custom_trackers,
+            &public_list_urls,
+        );
+        let (kept, public, public_list) = if combined_trackers.is_empty() {
+            (meta.torrent.clone(), Some(0), 0)
+        } else {
+            match crate::torrents::with_public_list(&meta.torrent, &combined_trackers) {
                 Some((with, added)) => (with, Some(added), stamp),
                 None => (meta.torrent.clone(), None, stamp),
-            },
-            None => (meta.torrent.clone(), Some(0), 0),
+            }
         };
         if after {
             let (hash, bytes, wake) = (meta.info_hash.clone(), kept, self.ui_ctx.clone());
@@ -7606,9 +7734,8 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
-        if show && !self.progress.iter().any(|p| p.id == id) {
-            self.progress
-                .push(Progress::new(id, self.settings.show_complete));
+        if show {
+            self.push_started_progress(id);
         }
     }
 
@@ -7789,7 +7916,7 @@ impl App {
         }
         let dir = if r.folder.trim().is_empty() {
             self.settings
-                .category_dir(Category::Torrents, &self.downloads)
+                .download_dir(Category::Torrents, &self.downloads)
         } else {
             PathBuf::from(r.folder.trim())
         };
@@ -8041,7 +8168,10 @@ impl App {
                     p.address
                 );
                 if self.batch.is_none() {
-                    self.batch = Some(crate::batch::Batch::with_pattern(p));
+                    self.batch = Some(
+                        crate::batch::Batch::with_pattern(p)
+                            .with_one_folder(self.settings.one_folder),
+                    );
                 }
                 dialogs::raise(ctx, dialogs::dialog_viewport("batch"));
                 return;
@@ -8071,7 +8201,7 @@ impl App {
             let category = Category::of(&name);
             let dir = match &added.folder {
                 Some(folder) => folder.clone(),
-                None => self.settings.category_dir(category, &self.downloads),
+                None => self.settings.download_dir(category, &self.downloads),
             };
             // Numbered on as it starts if the name is taken then (#743): no disk here.
             let dest = mdm_engine::naming::guess(&dir, &name);
@@ -8399,7 +8529,7 @@ impl App {
             self.free_space.lock().unwrap().0 = Some(Instant::now());
             let dir = self
                 .settings
-                .category_dir(Category::General, &self.downloads);
+                .download_dir(Category::General, &self.downloads);
             let slot = self.free_space.clone();
             self.rt.spawn_blocking(move || {
                 // The folder may not exist yet: its nearest existing parent's volume.
@@ -8506,7 +8636,7 @@ impl App {
         }
         let name = mdm_engine::naming::sanitize(&mdm_engine::naming::file_name(None, &url));
         let category = category.unwrap_or_else(|| Category::of(&name));
-        let dir = self.settings.category_dir(category, &self.downloads);
+        let dir = self.settings.download_dir(category, &self.downloads);
         // Numbered on as it starts if the name is taken then (#743): no disk here.
         let dest = mdm_engine::naming::guess(&dir, &name);
         cmd.remote = false;
@@ -8603,10 +8733,11 @@ impl App {
             }
             let category = category.unwrap_or_else(|| crate::torrentdlg::category_of(&meta));
             let dir = dir.unwrap_or_else(|| {
-                crate::model::category_folder(
+                crate::model::download_folder(
                     category,
                     &self.downloads,
                     &self.settings.category_dirs,
+                    self.settings.one_folder,
                 )
             });
             if !meta.existing_in(&dir).is_empty() {
@@ -8716,6 +8847,15 @@ impl App {
             crate::unix::set_run_at_startup(new.launch_on_startup);
         }
         self.settings = new;
+        if let Some(g) = &mut self.grabber {
+            g.set_folder_policy(
+                self.settings.category_dirs.clone(),
+                self.settings.one_folder,
+            );
+        }
+        if let Some(b) = &mut self.batch {
+            b.set_one_folder(self.settings.one_folder);
+        }
         crate::regional::set(&self.settings.regional);
         crate::webmark::set(self.settings.mark_downloads);
         // Options → Remote: listening started, stopped or moved.
@@ -9492,7 +9632,8 @@ impl App {
             }
             Cmd::Batch => {
                 if self.batch.is_none() {
-                    self.batch = Some(crate::batch::Batch::new());
+                    self.batch =
+                        Some(crate::batch::Batch::new().with_one_folder(self.settings.one_folder));
                 }
             }
             // Read now, off the window's thread; what it holds opens a window when it comes
@@ -9628,6 +9769,7 @@ impl App {
         }
         let mut finished = Vec::new();
         let mut failed = Vec::new();
+        let mut cert_failures = Vec::new();
         let mut any_live = false;
         for i in &mut self.items {
             let unnamed = i.number_at_start || i.name_from_url;
@@ -9643,13 +9785,30 @@ impl App {
                     Status::Complete => {
                         // Downloaded again: its file is where MDM saved it.
                         i.moved_away = false;
+                        self.interactive_starts.remove(&i.id);
                         finished.push(i.id);
                     }
-                    Status::Error => failed.push(i.id),
+                    Status::Stopped => {
+                        self.interactive_starts.remove(&i.id);
+                    }
+                    Status::Error => {
+                        if self.interactive_starts.remove(&i.id)
+                            && let Some(mdm_engine::Error::Certificate(details)) =
+                                i.snap.as_ref().and_then(|s| s.failure.as_ref())
+                            && details.sha256.is_some()
+                            && !details.host.is_empty()
+                        {
+                            cert_failures.push((i.id, details.as_ref().clone()));
+                        }
+                        failed.push(i.id);
+                    }
                     _ => {}
                 }
             }
             any_live |= i.live.is_some();
+        }
+        for (id, details) in cert_failures {
+            self.queue_cert_prompt(CertTarget::Item(id), details);
         }
         // An archive is tested before its download counts as done (#1661): its finishing (its
         // sound, Download complete, its extraction) waits for the test's outcome.
@@ -12177,7 +12336,8 @@ impl App {
             self.settings.category_dirs.clone(),
             &self.rt,
             ctx,
-        );
+        )
+        .with_one_folder(self.settings.one_folder);
         fi.remember = self.settings.change_folder_on_last;
         fi.folders = self.settings.folder_history.clone();
         fi.nth = dialogs::Nth::free(self.file_infos.iter().map(|f| f.nth));
@@ -12464,9 +12624,8 @@ impl App {
             self.complete.push(Complete::of(i));
         } else if i.live.is_none() {
             self.start(id, true);
-        } else if self.settings.show_progress && !self.progress.iter().any(|p| p.id == id) {
-            self.progress
-                .push(Progress::new(id, self.settings.show_complete));
+        } else {
+            self.push_started_progress(id);
         }
     }
 
@@ -13010,6 +13169,7 @@ impl App {
                 s.grabber_hide_pages,
                 s.extract_delete,
             )
+            .with_one_folder(s.one_folder)
         });
         grabber.add(found, source, |u| known.contains(u.as_str()));
     }
@@ -13061,7 +13221,7 @@ impl App {
                 };
                 let category = Category::of(&name);
                 let dir = if pk.folder.as_os_str().is_empty() {
-                    self.settings.category_dir(category, &self.downloads)
+                    self.settings.download_dir(category, &self.downloads)
                 } else {
                     pk.folder.clone()
                 };
@@ -13070,6 +13230,7 @@ impl App {
                 let dir = d.within.iter().fold(dir, |dir, name| {
                     dir.join(mdm_engine::naming::sanitize(name))
                 });
+                let given_name = d.file_name.is_some();
                 let checksum = d.checksum.clone();
                 // Numbered on as it starts if the name is taken then (#743): no disk here, for
                 // each of thousands of links.
@@ -13101,8 +13262,9 @@ impl App {
                     if checksum.is_some() {
                         i.checksum = checksum;
                     }
-                    // A name the server didn't give (none looked up) may still change.
-                    if size.is_none() {
+                    // A name the server didn't give (none looked up) may still change, unless an
+                    // import list gave a `filename:` line (#1963).
+                    if size.is_none() && !given_name {
                         i.name_from_url = true;
                     }
                 }
@@ -13845,6 +14007,18 @@ impl App {
                 }
             }
         }
+        if let Some((target, mut d)) = self.cert_prompt.take() {
+            match d.show(ctx) {
+                Outcome::Open => self.cert_prompt = Some((target, d)),
+                Outcome::Closed => {
+                    self.cert_prompt = self.cert_prompts_waiting.pop_front();
+                }
+                Outcome::Done(choice) => {
+                    self.apply_cert_choice(target, &d.details, choice, ctx);
+                    self.cert_prompt = self.cert_prompts_waiting.pop_front();
+                }
+            }
+        }
         if let Some((q, d)) = &mut self.confirm_queue_delete {
             match d.show(ctx) {
                 Outcome::Open => {}
@@ -13870,8 +14044,12 @@ impl App {
                     self.add_url = None;
                     self.open_torrent_dialog(Some(new.url.to_string()), ctx);
                 }
-                // A .torrent's address (#39): Add torrent fetches it and shows what it holds.
-                Outcome::Done(new) if crate::torrents::is_torrent_url(&new.url, None, None) => {
+                // A .torrent's address (#39): Add torrent fetches it and shows what it holds, unless
+                // Torrent settings save .torrent links as normal downloads (#1958).
+                Outcome::Done(new)
+                    if !self.settings.torrent_links_as_file
+                        && crate::torrents::is_torrent_url(&new.url, None, None) =>
+                {
                     self.add_url = None;
                     let parts = self.request_parts(
                         &new.url,
@@ -13902,7 +14080,7 @@ impl App {
                     self.add_url = None;
                     let dir = self
                         .settings
-                        .category_dir(Category::General, &self.downloads);
+                        .download_dir(Category::General, &self.downloads);
                     self.gallery_dlg =
                         Some(crate::gallerydlg::GalleryDialog::new(dir, new.url.as_str()));
                 }
@@ -14108,11 +14286,13 @@ impl App {
                 Outcome::Done(crate::torrentdlg::TorrentChoice {
                     share,
                     assoc,
+                    links_as_file,
                     net,
                     upload,
                     seeding,
                 }) => {
                     self.torrent_settings = None;
+                    self.settings.torrent_links_as_file = links_as_file;
                     // The network: the next torrent session takes it (torrent_tick).
                     net.apply(&mut self.settings);
                     // The upload limit: at once (torrent_tick sets it on the session).
@@ -14310,6 +14490,11 @@ impl App {
                         crate::settings::share_video_settings(&self.settings);
                         self.dirty = true;
                     }
+                    if self.settings.video_audio_cover != v.audio_cover() {
+                        self.settings.video_audio_cover = v.audio_cover();
+                        crate::settings::share_video_settings(&self.settings);
+                        self.dirty = true;
+                    }
                     self.video_dlg = None;
                     match out {
                         crate::videodlg::VideoOut::One(add) => {
@@ -14409,6 +14594,9 @@ impl App {
                 self.zip_preview_asked = None;
             }
             let out = fi.show(ctx, &mut self.icons);
+            if let Some(details) = fi.take_cert_error() {
+                self.queue_cert_prompt(CertTarget::FileInfo(fi.nth), details);
+            }
             if std::mem::take(&mut fi.new_category) {
                 self.category_for_file_info = Some(fi.nth);
                 self.run(Cmd::AddCategory, None, ctx);
@@ -14854,6 +15042,7 @@ impl App {
             crate::pacfetch::watch_system(&self.rt);
         }
         crate::settings::share_proxy(self.settings.proxy());
+        crate::settings::share_site_rules(&self.settings.site_rules);
         crate::settings::share_dns(self.settings.dns());
         crate::settings::share_video_settings(&self.settings);
         crate::extractq::share_chosen_7zip(&self.settings.seven_zip_path);
@@ -15098,7 +15287,7 @@ impl App {
                 .unwrap_or_else(|| crate::model::browser_guess(&url, &context));
             let name = mdm_engine::naming::sanitize(&name);
             let category = Category::of(&name);
-            let dir = self.settings.category_dir(category, &self.downloads);
+            let dir = self.settings.download_dir(category, &self.downloads);
             // Numbered on as it starts if the name is taken then (#743): no disk here.
             let dest = mdm_engine::naming::guess(&dir, &name);
             let size = context.size;
@@ -16555,6 +16744,139 @@ mod add_batch_tests {
         let dests: Vec<_> = one.items.iter().map(|i| i.dest.clone()).collect();
         assert_eq!(dests, [folder.join("img01.jpg"), folder.join("part02.zip")]);
         assert!(!folder.exists(), "nothing made on the disk by OK");
+
+        // #1973: One folder for every download sends every batch file straight to General while
+        // preserving each item's category.
+        let mut same = app();
+        same.settings.one_folder = true;
+        same.add_batch(added(None));
+        let all_dir = same
+            .settings
+            .download_dir(Category::General, &same.downloads);
+        assert_eq!(same.items[0].category, Category::General);
+        assert_eq!(same.items[1].category, Category::Compressed);
+        for i in &same.items {
+            assert_eq!(i.dest.parent(), Some(all_dir.as_path()), "{:?}", i.dest);
+        }
+    }
+
+    #[test]
+    fn progress_mode_controls_new_progress_windows() {
+        let mut a = app();
+        a.settings.show_progress = crate::settings::ProgressMode::Hidden;
+        a.push_started_progress(1);
+        assert!(a.progress.is_empty());
+
+        a.settings.show_progress = crate::settings::ProgressMode::Normally;
+        a.push_started_progress(1);
+        assert_eq!(a.progress.len(), 1);
+        assert!(!a.progress[0].start_minimized);
+
+        a.settings.show_progress = crate::settings::ProgressMode::Minimized;
+        a.push_started_progress(2);
+        assert_eq!(a.progress.len(), 2);
+        assert!(a.progress[1].start_minimized);
+    }
+
+    #[test]
+    fn torrent_links_as_file_downloads_torrent_urls_normally_but_keeps_magnets() {
+        let ctx = egui::Context::default();
+        let mut a = app();
+        a.settings.torrent_links_as_file = true;
+        a.settings.show_start_dialog = true;
+
+        // .torrent web link opens Download File Info rather than Add torrent when enabled.
+        let cmd = ipc::Command {
+            url: Some("https://example.test/linux.torrent".into()),
+            name: Some("linux.torrent".into()),
+            ..Default::default()
+        };
+        a.handle_command(cmd, &ctx);
+        assert!(a.torrent_dlg.is_none());
+        assert_eq!(a.file_infos.len(), 1);
+        assert_eq!(
+            a.file_infos[0].url.as_str(),
+            "https://example.test/linux.torrent"
+        );
+
+        // Magnets still open Add torrent.
+        let magnet = ipc::Command {
+            url: Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into()),
+            ..Default::default()
+        };
+        a.handle_command(magnet, &ctx);
+        assert!(a.torrent_dlg.is_some());
+    }
+
+    #[test]
+    fn site_rule_proxy_precedence_and_route_preservation() {
+        let mut a = app();
+        a.settings.proxy_mode = 3;
+        a.settings.proxy_host = "10.0.0.10".into();
+        a.settings.proxy_port = "8080".into();
+        a.settings.proxy_http = true;
+        a.settings.proxy_https = true;
+        a.settings.site_rules = vec![
+            mdm_ipc::siterules::SiteRule {
+                site: "*.proxied.test".into(),
+                proxy: Some("socks5://10.0.0.2:1080".into()),
+                proxy_user: "u".into(),
+                proxy_pass: "p".into(),
+                ..Default::default()
+            },
+            mdm_ipc::siterules::SiteRule {
+                site: "*.direct.test".into(),
+                proxy: Some(String::new()),
+                ..Default::default()
+            },
+        ];
+        a.route = mdm_engine::Route::Down {
+            label: "VPN".into(),
+        };
+
+        let proxied_url = url::Url::parse("https://files.proxied.test/a.zip").unwrap();
+        let req = a.request_parts(&proxied_url, None, &Default::default(), true);
+        assert_eq!(
+            req.opts.proxy,
+            mdm_engine::Proxy::Manual {
+                url: "socks5://10.0.0.2:1080".into(),
+                login: Some(("u".into(), "p".into())),
+                http: true,
+                https: true,
+            }
+        );
+        assert_eq!(
+            req.opts.route,
+            mdm_engine::Route::Down {
+                label: "VPN".into()
+            }
+        );
+
+        let direct_url = url::Url::parse("https://files.direct.test/a.zip").unwrap();
+        let direct = a.request_parts(&direct_url, None, &Default::default(), true);
+        assert_eq!(direct.opts.proxy, mdm_engine::Proxy::None);
+
+        let other_url = url::Url::parse("https://other.test/a.zip").unwrap();
+        let other = a.request_parts(&other_url, None, &Default::default(), true);
+        assert!(
+            matches!(other.opts.proxy, mdm_engine::Proxy::Manual { url, .. } if url == "http://10.0.0.10:8080")
+        );
+
+        // Download's own proxy overrides site rule's proxy.
+        let mut headers = req.headers.clone();
+        let mut opts = req.opts.clone();
+        crate::requestedit::apply_own(
+            &crate::model::OwnRequest {
+                proxy: Some("10.0.0.9:3128".into()),
+                ..Default::default()
+            },
+            &mut headers,
+            &mut opts,
+            32,
+        );
+        assert!(
+            matches!(opts.proxy, mdm_engine::Proxy::Manual { url, .. } if url == "http://10.0.0.9:3128")
+        );
     }
 }
 
@@ -18494,7 +18816,7 @@ mod redownload_tests {
             columns: None,
             settings: Settings {
                 // No windows: the test looks at the rows.
-                show_progress: false,
+                show_progress: crate::settings::ProgressMode::Hidden,
                 show_complete: false,
                 ..Settings::default()
             },
@@ -18770,7 +19092,7 @@ mod fresh_address_tests {
             columns: None,
             settings: Settings {
                 // No windows: the test looks at the rows.
-                show_progress: false,
+                show_progress: crate::settings::ProgressMode::Hidden,
                 show_complete: false,
                 ..Settings::default()
             },
@@ -19722,7 +20044,7 @@ mod stop_and_keep_tests {
             columns: None,
             settings: Settings {
                 // No windows: the test looks at the rows.
-                show_progress: false,
+                show_progress: crate::settings::ProgressMode::Hidden,
                 show_complete: false,
                 ..Settings::default()
             },
@@ -19828,5 +20150,96 @@ mod stop_and_keep_tests {
             .len();
         assert!(kept > 0);
         assert_eq!(row.size, Some(kept));
+    }
+
+    #[test]
+    fn https_cert_prompt_once_always_cancel_and_unattended_queue() {
+        let rt = runtime();
+        let lab = rt
+            .block_on(LabServer::start(Config {
+                tls: true,
+                cert: mdm_labserver::Cert::SelfSigned,
+                ..Config::default()
+            }))
+            .unwrap();
+        let port = lab.addr().port();
+        let url = url::Url::parse(&format!("https://localhost:{port}/gen/16K")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut item_interactive =
+            Item::new(1, url.clone(), dir.path().join("a.bin"), Category::General);
+        item_interactive.last_try = None;
+        let item_queue = Item::new(2, url, dir.path().join("b.bin"), Category::General);
+        let mut app = app_with(rt, vec![item_interactive, item_queue], Vec::new());
+        let wait_id = |app: &mut App, id: u64| {
+            let ctx = egui::Context::default();
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                app.poll(&ctx);
+                let row = get(app, id);
+                if row.live.is_none() && row.status != Status::Queued {
+                    break;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "never came: {id} {:?} {:?}",
+                    row.status,
+                    row.error
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Background queue start (`show = false`): stops with detailed error and NEVER prompts.
+        app.start(2, false);
+        wait_id(&mut app, 2);
+        let row_q = get(&app, 2);
+        assert_eq!(row_q.status, Status::Error);
+        assert!(
+            row_q
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("SHA-256:"))
+        );
+        assert!(app.cert_prompt.is_none());
+
+        // Interactive start (`show = true`): fails once and queues CertPrompt.
+        app.start(1, true);
+        wait_id(&mut app, 1);
+        let (_, prompt) = app.cert_prompt.take().expect("CertPrompt opened");
+        let details = prompt.details;
+        assert_eq!(details.host, "localhost");
+        assert_eq!(details.port, port);
+        assert!(details.self_signed);
+        assert!(details.sha256.is_some());
+
+        // "Continue once" trusts in memory only (settings stays empty) and completes download 1.
+        let ctx = egui::Context::default();
+        app.apply_cert_choice(
+            CertTarget::Item(1),
+            &details,
+            dialogs::CertChoice::Once,
+            &ctx,
+        );
+        assert!(app.settings.trusted_certs.is_empty());
+        assert_eq!(app.session_trusted_certs.len(), 1);
+        wait_id(&mut app, 1);
+        assert_eq!(get(&app, 1).status, Status::Complete);
+
+        // Background queue still rejects unless pre-approved via "Always for this site".
+        app.start(2, false);
+        wait_id(&mut app, 2);
+        assert_eq!(get(&app, 2).status, Status::Error);
+        assert!(app.cert_prompt.is_none());
+
+        // "Always for this site" persists in settings so background queue now succeeds.
+        app.apply_cert_choice(
+            CertTarget::Item(2),
+            &details,
+            dialogs::CertChoice::Always,
+            &ctx,
+        );
+        assert_eq!(app.settings.trusted_certs.len(), 1);
+        wait_id(&mut app, 2);
+        assert_eq!(get(&app, 2).status, Status::Complete);
     }
 }

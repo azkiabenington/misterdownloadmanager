@@ -99,7 +99,7 @@ pub fn describe(e: &Error) -> String {
             // i18n: a download's error on a computer (a minimal Linux) without the certificates that secure connections check servers with; "ca-certificates" is the package's name, left as is
             t("this computer has no certificates to check the server with: install the ca-certificates package, then try again").to_owned()
         }
-        Error::Certificate(problem) => certificate(*problem).to_owned(),
+        Error::Certificate(details) => certificate_details(details),
         Error::Net { kind, cause } => {
             let what = match kind {
                 NetKind::Connect => t("cannot connect to the server"),
@@ -219,6 +219,72 @@ fn certificate(problem: CertProblem) -> &'static str {
         CertProblem::Other => t(
             "the site's security certificate was refused, so MDM can't be sure it's the real site",
         ),
+    }
+}
+
+/// Detailed localized explanation of a refused certificate (including expiry date, self-signed vs
+/// unknown issuer, or certificate hostnames, #1964).
+pub fn certificate_reason(details: &mdm_engine::CertDetails) -> String {
+    if details.host.is_empty() && details.sha256.is_none() {
+        return certificate(details.problem).to_owned();
+    }
+    match details.problem {
+        CertProblem::Expired => {
+            if let Some(ts) = details.expired_at {
+                fmt(
+                    // i18n: why a certificate was refused (#1964): {date} is when it expired (UTC)
+                    t("the site's security certificate expired on {date}"),
+                    &[("date", &ltr(&mdm_engine::format_utc_date(ts)))],
+                )
+            } else {
+                certificate(CertProblem::Expired).to_owned()
+            }
+        }
+        CertProblem::NotYetValid => {
+            if let Some(ts) = details.not_before {
+                fmt(
+                    // i18n: why a certificate was refused (#1964): {date} is when it becomes valid (UTC)
+                    t("the site's security certificate is not valid until {date}"),
+                    &[("date", &ltr(&mdm_engine::format_utc_date(ts)))],
+                )
+            } else {
+                certificate(CertProblem::NotYetValid).to_owned()
+            }
+        }
+        CertProblem::Untrusted => {
+            if details.self_signed {
+                // i18n: why a certificate was refused (#1964): signed by the site itself
+                t("the site's security certificate is self-signed and not trusted by this computer")
+                    .to_owned()
+            } else {
+                // i18n: why a certificate was refused (#1964): signed by an unknown authority
+                t("the site's security certificate is from an untrusted issuer").to_owned()
+            }
+        }
+        CertProblem::WrongName => {
+            if !details.cert_names.is_empty() {
+                fmt(
+                    // i18n: why a certificate was refused (#1964): {names} are the domain names on the certificate
+                    t("the site's security certificate is issued for {names}"),
+                    &[("names", &ltr(&details.cert_names.join(", ")))],
+                )
+            } else {
+                certificate(CertProblem::WrongName).to_owned()
+            }
+        }
+        other => certificate(other).to_owned(),
+    }
+}
+
+fn certificate_details(details: &mdm_engine::CertDetails) -> String {
+    let reason = certificate_reason(details);
+    let server = details.server_label();
+    let fp = details.fingerprint();
+    match (server.is_empty(), fp) {
+        (true, None) => reason,
+        (false, None) => format!("{reason} ({server})"),
+        (true, Some(fp)) => format!("{reason} (SHA-256: {fp})"),
+        (false, Some(fp)) => format!("{reason} ({server}; SHA-256: {fp})"),
     }
 }
 
@@ -707,7 +773,7 @@ mod tests {
         ];
         let said: Vec<String> = all
             .iter()
-            .map(|p| describe(&Error::Certificate(*p)))
+            .map(|p| describe(&Error::Certificate(Box::new((*p).into()))))
             .collect();
         for (p, s) in all.iter().zip(&said) {
             assert!(s.contains("certificate"), "{p:?}: {s}");
@@ -718,6 +784,21 @@ mod tests {
         assert!(said[5].contains("isn't made for websites"));
         let distinct: std::collections::HashSet<_> = said.iter().collect();
         assert_eq!(distinct.len(), all.len());
+
+        let detailed = Error::Certificate(Box::new(mdm_engine::CertDetails {
+            problem: P::Expired,
+            host: "expired.example.test".into(),
+            port: 8443,
+            sha256: Some([0xab; 32]),
+            expired_at: Some(1_700_000_000),
+            not_before: None,
+            self_signed: false,
+            cert_names: Vec::new(),
+        }));
+        let text = describe(&detailed);
+        assert!(text.contains("2023-11-14"), "{text}");
+        assert!(text.contains("expired.example.test:8443"), "{text}");
+        assert!(text.contains("AB:AB:"), "{text}");
     }
 
     /// #816: a helper that couldn't be downloaded names the server and why, and says what to do.

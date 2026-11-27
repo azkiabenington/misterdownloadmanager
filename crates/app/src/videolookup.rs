@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use mdm_ipc::api::{VideoChoice, VideoLookupAnswer, VideoNotice, lookup};
+use mdm_ipc::api::{VideoAudioTrack, VideoChoice, VideoLookupAnswer, VideoNotice, lookup};
 use mdm_tools::resolve::{Choice, Looked, Video};
 use mdm_tools::video::{InfoSlot, LOOKUP_WAIT, Preloaded, Subs};
 
@@ -56,10 +56,15 @@ pub enum Found {
 impl Found {
     /// What yt-dlp's look-up found, with the choices the Download video window offers for it
     /// (merged qualities when `merge`: ffmpeg is there).
+    #[cfg(test)]
     pub fn of(res: Result<Looked, String>, merge: bool) -> Found {
+        Self::of_lang(res, merge, "")
+    }
+
+    pub fn of_lang(res: Result<Looked, String>, merge: bool, pref_lang: &str) -> Found {
         match res {
             Ok(Looked::Video(v)) => {
-                let choices = mdm_tools::resolve::choices(&v, merge);
+                let choices = mdm_tools::resolve::choices_for_preferred(&v, merge, pref_lang);
                 Found::Video(v, choices)
             }
             Ok(Looked::List(_)) => Found::List,
@@ -107,10 +112,16 @@ struct Key {
     origin: Option<String>,
     user_agent: Option<String>,
     merge: bool,
+    pref_lang: String,
 }
 
 impl Key {
-    fn of(context: &mdm_ipc::Command, store_id: &Option<String>, merge: bool) -> Key {
+    fn of(
+        context: &mdm_ipc::Command,
+        store_id: &Option<String>,
+        merge: bool,
+        pref_lang: &str,
+    ) -> Key {
         Key {
             address: context.video_page.clone().unwrap_or_default(),
             private: context.private,
@@ -121,6 +132,7 @@ impl Key {
             origin: context.origin.clone(),
             user_agent: context.user_agent.clone(),
             merge,
+            pref_lang: pref_lang.trim().to_owned(),
         }
     }
 }
@@ -154,6 +166,7 @@ pub struct Job {
     pub info: InfoSlot,
     /// The qualities that need merging are offered (ffmpeg is there).
     pub merge: bool,
+    pub pref_lang: String,
     pub running: Running,
 }
 
@@ -180,25 +193,25 @@ pub struct Lookups {
 
 impl Lookups {
     /// Look `ask` up with yt-dlp `exe` and the browser's context of `cmd` (`rt`: for a plain
-    /// file's server): answered at once, `pending` with its token (`busy` while [`RUNNING`] run
-    /// already).
-    pub fn start(
+    /// file's server), using Options' preferred dubbed sound language (`pref_lang`, #1961).
+    pub fn start_with_lang(
         &mut self,
         ask: &mdm_ipc::VideoLookup,
         cmd: &mdm_ipc::Command,
         exe: PathBuf,
         rt: tokio::runtime::Handle,
         now: Instant,
+        pref_lang: &str,
     ) -> VideoLookupAnswer {
         // The qualities that need merging, when ffmpeg is there (as the window offers them).
         let merge = mdm_tools::tools_dir()
             .as_deref()
             .and_then(mdm_tools::ffmpeg::installed)
             .is_some();
-        if let Some(token) = self.share(ask, cmd, merge, now) {
+        if let Some(token) = self.share_with_lang(ask, cmd, merge, now, pref_lang) {
             return self.poll(&token, now);
         }
-        let Some(job) = self.begin(ask, cmd, merge, now) else {
+        let Some(job) = self.begin_with_lang(ask, cmd, merge, now, pref_lang) else {
             return VideoLookupAnswer::of(lookup::BUSY);
         };
         let (token, found, info) = (job.token.clone(), job.found.clone(), job.info.clone());
@@ -220,6 +233,7 @@ impl Lookups {
     /// than [`LOOKUP_WAIT`] ago (no second yt-dlp, no place among the [`RUNNING`] taken), or once
     /// it found the video, within [`TTL`] of its start, never longer. A failure or a list is
     /// never shared: the click looks it up again. None: nothing to share.
+    #[cfg(test)]
     pub fn share(
         &mut self,
         ask: &mdm_ipc::VideoLookup,
@@ -227,10 +241,21 @@ impl Lookups {
         merge: bool,
         now: Instant,
     ) -> Option<String> {
+        self.share_with_lang(ask, cmd, merge, now, "")
+    }
+
+    pub fn share_with_lang(
+        &mut self,
+        ask: &mdm_ipc::VideoLookup,
+        cmd: &mdm_ipc::Command,
+        merge: bool,
+        now: Instant,
+        pref_lang: &str,
+    ) -> Option<String> {
         self.prune(now);
         let context = context_of(ask, cmd);
         let store_id = store(&ask.store_id);
-        let key = Key::of(&context, &store_id, merge);
+        let key = Key::of(&context, &store_id, merge, pref_lang);
         let earlier = self.recent.iter().find(|r| {
             let age = now.saturating_duration_since(r.started);
             r.key == key
@@ -260,12 +285,24 @@ impl Lookups {
 
     /// A new look-up of `ask` with the browser's context of `cmd` (`merge`: offering merged
     /// qualities), for the caller to run ([`run`]); none (`busy`) while [`RUNNING`] run already.
+    #[cfg(test)]
     pub fn begin(
         &mut self,
         ask: &mdm_ipc::VideoLookup,
         cmd: &mdm_ipc::Command,
         merge: bool,
         now: Instant,
+    ) -> Option<Job> {
+        self.begin_with_lang(ask, cmd, merge, now, "")
+    }
+
+    pub fn begin_with_lang(
+        &mut self,
+        ask: &mdm_ipc::VideoLookup,
+        cmd: &mdm_ipc::Command,
+        merge: bool,
+        now: Instant,
+        pref_lang: &str,
     ) -> Option<Job> {
         self.prune(now);
         // Only this (the window's) thread takes places; the look-ups' threads only give them
@@ -289,10 +326,11 @@ impl Lookups {
             found: found.clone(),
             info: info.clone(),
             merge,
+            pref_lang: pref_lang.trim().to_owned(),
             running,
         };
         // The one a later click shares, in place of any earlier one of the same thing.
-        let key = Key::of(&context, &store_id, merge);
+        let key = Key::of(&context, &store_id, merge, pref_lang);
         self.recent.retain(|r| r.key != key);
         while self.recent.len() >= KEPT {
             self.recent.remove(0);
@@ -359,10 +397,27 @@ impl Lookups {
         if pick.choice >= CHOICES {
             return None;
         }
-        let (video, choice) = match &*lock(&s.found) {
+        let (video, mut choice) = match &*lock(&s.found) {
             Found::Video(v, choices) => (v.clone(), choices.get(pick.choice)?.clone()),
             _ => return None,
         };
+        if let Some(lang) = pick
+            .audio_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            && choice.audio_lang.as_deref() != Some(lang)
+            && !mdm_tools::resolve::audio_tracks(&video).is_empty()
+        {
+            let localized = mdm_tools::resolve::choices_with_audio(&video, s.merge, Some(lang));
+            if let Some(matched) = localized
+                .iter()
+                .find(|c| c.label == choice.label)
+                .or_else(|| localized.get(pick.choice))
+            {
+                choice = matched.clone();
+            }
+        }
         let s = self.searches.remove(&pick.token)?;
         Some(Picked {
             address: s.address,
@@ -447,6 +502,9 @@ fn menu_choice(c: &Choice) -> VideoChoice {
         range: c.range.clone(),
         approx: c.approx && c.size.is_some(),
         compatible: mdm_tools::resolve::is_compatible(c),
+        audio_lang: c.audio_lang.clone(),
+        audio_lang_name: c.audio_lang_name.clone(),
+        audio_original: c.audio_original,
     }
 }
 
@@ -475,6 +533,14 @@ fn answer(token: &str, s: &Search) -> VideoLookupAnswer {
             title: Some(cut(title_of(v, &s.address, &s.context), TITLE_MAX)),
             choices: choices.iter().take(CHOICES).map(menu_choice).collect(),
             notice: notice(v),
+            audio_tracks: mdm_tools::resolve::audio_tracks(v)
+                .into_iter()
+                .map(|t| VideoAudioTrack {
+                    code: t.code,
+                    name: t.name,
+                    original: t.original,
+                })
+                .collect(),
             ..VideoLookupAnswer::of(lookup::READY)
         },
         Found::List => VideoLookupAnswer::of(lookup::LIST),
@@ -569,16 +635,18 @@ fn settle(
     found: &Shared,
     info: &InfoSlot,
     merge: bool,
+    pref_lang: &str,
     rt: &tokio::runtime::Handle,
     fast: impl std::future::Future<Output = Option<Video>> + Send + 'static,
     slow: impl FnOnce() -> Kept,
 ) {
     let mine = found.clone();
+    let lang = pref_lang.to_owned();
     let reading = rt.spawn(async move {
         if let Some(v) = fast.await {
             let mut found = lock(&mine);
             if matches!(*found, Found::Looking) {
-                *found = Found::of(Ok(Looked::Video(v)), merge);
+                *found = Found::of_lang(Ok(Looked::Video(v)), merge, &lang);
             }
         }
     });
@@ -592,7 +660,7 @@ fn settle(
     }
     let mut found = lock(found);
     if matches!(*found, Found::Looking) {
-        *found = Found::of(res, merge);
+        *found = Found::of_lang(res, merge, pref_lang);
     }
 }
 
@@ -612,6 +680,7 @@ pub fn run(job: Job, exe: PathBuf, rt: tokio::runtime::Handle) -> std::io::Resul
                 found,
                 info,
                 merge,
+                pref_lang,
                 running,
                 ..
             } = job;
@@ -628,7 +697,7 @@ pub fn run(job: Job, exe: PathBuf, rt: tokio::runtime::Handle) -> std::io::Resul
             };
             // yt-dlp's look-up all the same (the click asked for the video): kept for the
             // download, and the menu's answer when MDM can't read the stream.
-            settle(&found, &info, merge, &rt, fast, || {
+            settle(&found, &info, merge, &pref_lang, &rt, fast, || {
                 crate::videodlg::look_up_kept(&exe, &address, &browser, &rt)
             });
             drop(running);
@@ -676,6 +745,7 @@ mod tests {
             token: token.into(),
             choice,
             store_id: store.map(str::to_owned),
+            ..Default::default()
         }
     }
 
@@ -1078,6 +1148,7 @@ mod tests {
             &found,
             &info,
             false,
+            "",
             rt.handle(),
             reading("mine", 0),
             || {
@@ -1094,6 +1165,7 @@ mod tests {
             &found,
             &info,
             false,
+            "",
             rt.handle(),
             reading("mine", 300),
             || ytdlp("yt-dlp's"),
@@ -1109,6 +1181,7 @@ mod tests {
             &found,
             &info,
             false,
+            "",
             rt.handle(),
             reading("mine", 200),
             failed,
@@ -1118,7 +1191,15 @@ mod tests {
 
         // Both fail: yt-dlp's error.
         let (found, info) = fresh();
-        settle(&found, &info, false, rt.handle(), reading("", 100), failed);
+        settle(
+            &found,
+            &info,
+            false,
+            "",
+            rt.handle(),
+            reading("", 100),
+            failed,
+        );
         assert_eq!(title(&found), "failed: yt-dlp failed: no");
         drop(info);
 
@@ -1126,10 +1207,18 @@ mod tests {
         let (found, info) = fresh();
         let begun = Instant::now();
         let mut started = None;
-        settle(&found, &info, false, rt.handle(), reading("", 3000), || {
-            started = Some(begun.elapsed());
-            ytdlp("yt-dlp's")
-        });
+        settle(
+            &found,
+            &info,
+            false,
+            "",
+            rt.handle(),
+            reading("", 3000),
+            || {
+                started = Some(begun.elapsed());
+                ytdlp("yt-dlp's")
+            },
+        );
         assert!(started.unwrap() < Duration::from_millis(100), "{started:?}");
         assert!(begun.elapsed() < Duration::from_secs(1));
         assert_eq!(title(&found), "yt-dlp's");
@@ -1519,5 +1608,47 @@ mod tests {
             (lookup::FAILED, Some(lookup::NO_CHOICES))
         );
         assert!(none.notice.is_some());
+    }
+
+    #[test]
+    fn dubbed_video_exposes_audio_tracks_and_switches_on_pick() {
+        const DUBBED: &str = r#"{"title": "Talk", "duration": 60, "language": "en", "formats": [
+            {"format_id": "140-en", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "en", "language_preference": 10, "format_note": "English (Original)", "filesize": 900},
+            {"format_id": "140-es", "ext": "m4a", "vcodec": "none", "acodec": "mp4a", "language": "es", "language_preference": -2, "format_note": "Spanish", "filesize": 950},
+            {"format_id": "137", "ext": "mp4", "height": 1080, "vcodec": "avc1", "acodec": "none", "filesize": 8000}]}"#;
+        let mut l = Lookups::default();
+        let now = Instant::now();
+        let job = l
+            .begin_with_lang(
+                &look(PAGE, None, None),
+                &sent(false, "a=1"),
+                true,
+                now,
+                "fr",
+            )
+            .unwrap();
+        let v = mdm_tools::resolve::parse_looked(DUBBED.as_bytes()).unwrap();
+        // Preferred "fr" unavailable -> falls back to original "en".
+        *lock(&job.found) = Found::of_lang(Ok(v), true, &job.pref_lang);
+        let ready = l.poll(&job.token, now);
+        assert_eq!(ready.audio_tracks.len(), 2);
+        assert!(ready.audio_tracks[0].original && ready.audio_tracks[0].code == "en");
+        assert_eq!(ready.choices[0].audio_lang.as_deref(), Some("en"));
+        assert!(ready.choices[0].audio_original);
+        // Switching to "es" via VideoPick picks the Spanish dubbed audio selector!
+        let picked = l
+            .pick(
+                &VideoPick {
+                    token: job.token.clone(),
+                    choice: 0,
+                    store_id: None,
+                    audio_lang: Some("es".into()),
+                },
+                false,
+                now,
+            )
+            .unwrap();
+        assert!(picked.choice.selector.starts_with("137+140-es/"));
+        assert_eq!(picked.choice.size, Some(8950));
     }
 }

@@ -290,6 +290,23 @@ pub fn keep_theme(
     open: bool,
     activate: bool,
 ) {
+    keep_theme_with(ctx, vid, key, title, dark, open, activate, false, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn keep_theme_with(
+    ctx: &egui::Context,
+    vid: ViewportId,
+    key: egui::Id,
+    title: &str,
+    dark: bool,
+    open: bool,
+    activate: bool,
+    start_minimized: bool,
+    hwnd: Option<isize>,
+) {
+    #[cfg(not(windows))]
+    let _ = hwnd;
     let theme_key = key.with("theme");
     let shown_key = key.with("shown");
     let front_key = key.with("front");
@@ -325,7 +342,20 @@ pub fn keep_theme(
     #[cfg(windows)]
     keep_placed(ctx, key, title, shown);
     if sent.is_some() && !shown {
-        ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Visible(true));
+        if start_minimized {
+            #[cfg(windows)]
+            let revealed = !crate::offscreen()
+                && (hwnd.is_some_and(crate::win32::show_minimized_on)
+                    || crate::win32::show_minimized(title));
+            #[cfg(not(windows))]
+            let revealed = false;
+            if !revealed {
+                ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Minimized(true));
+                ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Visible(true));
+            }
+        } else {
+            ctx.send_viewport_cmd_to(vid, egui::ViewportCommand::Visible(true));
+        }
         ctx.data_mut(|d| d.insert_temp(shown_key, true));
         // The next frame sees where it went (below).
         ctx.request_repaint();
@@ -334,14 +364,14 @@ pub fn keep_theme(
     // didn't give it the foreground (#208: Download File Info behind the browser that asked for
     // it), or on macOS where `makeKeyAndOrderFront:` alone never activates the app behind the
     // browser or another program. Not in off-screen test runs, whose windows stay out of the way,
-    // and never for passive notices (Download complete). Elsewhere the window manager places a
-    // new window and decides on its focus; an app has no say there.
+    // and never for passive notices (Download complete) or windows started minimized. Elsewhere the
+    // window manager places a new window and decides on its focus; an app has no say there.
     // Looked for in a few frames at most (its title may change meanwhile: a progress window's).
     #[cfg(windows)]
     {
         const TRIES: u32 = 30;
         let tries = ctx.data(|d| d.get_temp::<u32>(front_key).unwrap_or(0));
-        if shown && !crate::offscreen() && tries < TRIES {
+        if activate && shown && !crate::offscreen() && tries < TRIES {
             let tries = match crate::win32::come_forward(title) {
                 Some(lifted) => {
                     if lifted {
@@ -1374,12 +1404,16 @@ pub struct FileInfo {
     request: crate::app::RequestParts,
     probe: Arc<Mutex<Option<Probed>>>,
     info: Option<Result<ProbeInfo, String>>,
+    /// Certificate refusal from the last background probe (#1964), taken once by `App` to prompt.
+    probe_cert: Option<mdm_engine::CertDetails>,
     /// The look's open answer, for the download to read instead of asking again (#28).
     kept: Option<mdm_engine::KeptAnswer>,
     edited: bool,
     downloads: PathBuf,
     /// Options → Save to folders per category (label, folder).
     dirs: Vec<(String, String)>,
+    /// Options → Save to → One folder for every download (#1973).
+    pub one_folder: bool,
     category_open: bool,
     /// Browser request context for the download this dialog adds.
     pub context: mdm_ipc::Command,
@@ -1476,7 +1510,7 @@ impl FileInfo {
             .clone()
             .unwrap_or_else(|| crate::model::browser_guess(&new.url, &context));
         let category = Category::of(&name);
-        let folder = crate::model::category_folder(category, &downloads, &dirs);
+        let folder = crate::model::download_folder(category, &downloads, &dirs, false);
         let mut place = SaveAsPlace::new(Some(ctx));
         let save_as = place.name_in(&folder, &name);
         let (probe, info) = match from_browser {
@@ -1513,10 +1547,12 @@ impl FileInfo {
             remember: false,
             probe,
             info,
+            probe_cert: None,
             kept: None,
             edited: false,
             downloads,
             dirs,
+            one_folder: false,
             category_open: false,
             context,
             asking: FolderGate::default(),
@@ -1553,8 +1589,24 @@ impl FileInfo {
         self.through = self.route.through(&self.url);
         self.probe = start_probe(&self.rt, ctx, &self.url, &self.request);
         self.info = None;
+        self.probe_cert = None;
         // The old way's answer is closed.
         self.kept = None;
+    }
+
+    /// Refused HTTPS certificate from the probe, if any (#1964).
+    pub fn take_cert_error(&mut self) -> Option<mdm_engine::CertDetails> {
+        self.probe_cert.take()
+    }
+
+    /// Re-run the probe with an updated list of trusted certificates (#1964).
+    pub fn retry_with_trusted(
+        &mut self,
+        trusted: Vec<mdm_engine::TrustedCert>,
+        ctx: &egui::Context,
+    ) {
+        self.request.opts.trusted_certs = trusted;
+        self.look_again(ctx);
     }
 
     /// The account that takes the address appeared or changed (the services' host lists are
@@ -1587,8 +1639,12 @@ impl FileInfo {
                 if !self.edited {
                     let name = mdm_engine::naming::file_name(None, &url);
                     self.category = Category::of(&name);
-                    let dir =
-                        crate::model::category_folder(self.category, &self.downloads, &self.dirs);
+                    let dir = crate::model::download_folder(
+                        self.category,
+                        &self.downloads,
+                        &self.dirs,
+                        self.one_folder,
+                    );
                     self.save_as = self.place.name_in(&dir, &name);
                 }
                 // Another address: the browser's name, size and form are not its own, and on
@@ -1663,9 +1719,24 @@ impl FileInfo {
         self.replace.clone().filter(|p| *p == self.dest())
     }
 
+    /// Use `one_folder` policy (#1973) while keeping saved per-category folders untouched.
+    pub fn with_one_folder(mut self, one: bool) -> Self {
+        self.one_folder = one;
+        if !self.edited {
+            let folder =
+                crate::model::download_folder(self.category, &self.downloads, &self.dirs, one);
+            let name = Path::new(&self.save_as)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.save_as = self.place.name_in(&folder, &name);
+        }
+        self
+    }
+
     /// "Remember this path for … category": the category and the folder to keep for it.
     pub fn remembered(&self) -> Option<(Category, String)> {
-        self.remember.then(|| {
+        (!self.one_folder && self.remember).then(|| {
             let dir = Path::new(&self.save_as)
                 .parent()
                 .map(|d| d.display().to_string())
@@ -1835,7 +1906,7 @@ impl FileInfo {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let folder = crate::model::category_folder(c, &self.downloads, &self.dirs);
+        let folder = crate::model::download_folder(c, &self.downloads, &self.dirs, self.one_folder);
         self.save_as = self.place.name_in(&folder, &name);
         self.typed = false;
     }
@@ -1928,13 +1999,24 @@ impl FileInfo {
         if self.info.is_none()
             && let Some(res) = self.probe.lock().unwrap().take()
         {
-            let res = res.map(|(pi, kept)| {
-                self.kept = kept;
-                pi
-            });
+            let res = match res {
+                Ok((pi, kept)) => {
+                    self.kept = kept;
+                    Ok(pi)
+                }
+                Err((msg, cert)) => {
+                    self.probe_cert = cert;
+                    Err(msg)
+                }
+            };
             if let (Ok(pi), false) = (&res, self.edited) {
                 self.category = Category::of(&pi.file_name);
-                let dir = crate::model::category_folder(self.category, &self.downloads, &self.dirs);
+                let dir = crate::model::download_folder(
+                    self.category,
+                    &self.downloads,
+                    &self.dirs,
+                    self.one_folder,
+                );
                 self.save_as = self.place.name_in(&dir, &pi.file_name);
             }
             self.info = Some(res);
@@ -2124,14 +2206,15 @@ impl FileInfo {
                     o + vec2(104.0, 90.0),
                     &mut self.remember,
                     &caption,
-                    true,
+                    !self.one_folder,
                 );
                 let mut folder = format!(
                     "{}\\",
-                    display_path(&crate::model::category_folder(
+                    display_path(&crate::model::download_folder(
                         self.category,
                         &self.downloads,
-                        &self.dirs
+                        &self.dirs,
+                        self.one_folder,
                     ))
                     .trim_end_matches('\\')
                 );
@@ -2512,7 +2595,8 @@ fn cancel_waiting(ctx: &egui::Context, n: usize, nth: Nth) -> Outcome<bool> {
 /// Look `url` up in the background (name, size) as the download will ask it (`request`), the
 /// answer landing in the slot returned.
 /// A look's result: what it learned, and its open answer when the download can read it.
-type Probed = Result<(ProbeInfo, Option<mdm_engine::KeptAnswer>), String>;
+type Probed =
+    Result<(ProbeInfo, Option<mdm_engine::KeptAnswer>), (String, Option<mdm_engine::CertDetails>)>;
 
 fn start_probe(
     rt: &tokio::runtime::Handle,
@@ -2527,7 +2611,17 @@ fn start_probe(
         // In the interface language (the engine's own words are English).
         let res = mdm_engine::probe_kept(url, headers, &opts)
             .await
-            .map_err(|e| crate::errors::describe(&e));
+            .map_err(|e| {
+                let cert = match &e {
+                    mdm_engine::Error::Certificate(d)
+                        if d.sha256.is_some() && !d.host.is_empty() =>
+                    {
+                        Some(d.as_ref().clone())
+                    }
+                    _ => None,
+                };
+                (crate::errors::describe(&e), cert)
+            });
         *slot.lock().unwrap() = Some(res);
         ctx.request_repaint();
     });
@@ -6381,5 +6475,190 @@ mod tests {
         assert!(dialog_activates_on_open(Kind::Question));
         assert!(!dialog_activates_on_open(Kind::Notice { on_top: true }));
         assert!(!dialog_activates_on_open(Kind::Notice { on_top: false }));
+    }
+
+    #[test]
+    fn file_info_one_folder_uses_default_downloads_and_does_not_remember_category() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let fi = FileInfo::new(
+            NewUrl {
+                url: Url::parse("http://127.0.0.1:9/clip.mp4").unwrap(),
+                login: None,
+            },
+            mdm_ipc::Command::default(),
+            crate::app::RequestParts {
+                headers: Default::default(),
+                opts: Default::default(),
+            },
+            crate::debrid::Route::default(),
+            d.path().to_path_buf(),
+            vec![(
+                "Video".into(),
+                d.path().join("Movies").display().to_string(),
+            )],
+            rt.handle(),
+            &ctx,
+        )
+        .with_one_folder(true);
+        assert_eq!(fi.category, Category::Video);
+        assert_eq!(fi.dest().parent(), Some(d.path()));
+        let mut fi = fi;
+        fi.remember = true;
+        assert_eq!(fi.remembered(), None);
+        fi.set_category(Category::Music);
+        assert_eq!(fi.dest().parent(), Some(d.path()));
+    }
+
+    #[test]
+    fn cert_prompt_renders_details_and_returns_once_always_or_cancel() {
+        let details = mdm_engine::CertDetails {
+            problem: mdm_engine::CertProblem::Untrusted,
+            host: "self.example.test".into(),
+            port: 8443,
+            sha256: Some([0xab; 32]),
+            expired_at: None,
+            not_before: None,
+            self_signed: true,
+            cert_names: Vec::new(),
+        };
+        let mut p = CertPrompt::new(details);
+        let ctx = egui::Context::default();
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let out = p.show(ui.ctx());
+            assert!(matches!(out, Outcome::Open));
+        });
+        full.textures_delta.clear();
+        assert_eq!(p.details.server_label(), "self.example.test:8443");
+    }
+}
+
+/// Interactive prompt when an HTTPS server presents a certificate that failed validation (#1964).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertChoice {
+    Once,
+    Always,
+}
+
+pub struct CertPrompt {
+    pub details: mdm_engine::CertDetails,
+}
+
+impl CertPrompt {
+    pub fn new(details: mdm_engine::CertDetails) -> Self {
+        CertPrompt { details }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome<CertChoice> {
+        let reason = crate::errors::certificate_reason(&self.details);
+        let server = crate::i18n::ltr(&self.details.server_label());
+        let fp = self
+            .details
+            .fingerprint()
+            .unwrap_or_else(|| String::from("-"));
+        let key = "https-cert-warning";
+        let extra = grow_extra(ctx, key);
+        question(
+            ctx,
+            key,
+            // i18n: window title: HTTPS certificate warning prompt (#1964)
+            "Security certificate warning",
+            [470.0, 210.0 + extra],
+            false,
+            winui::LIGHT_BG(),
+            |ui, o| {
+                let p = ui.painter().clone();
+                let ink = winui::LIGHT_TEXT();
+                let server_line = crate::i18n::fmt(
+                    // i18n: HTTPS certificate prompt: {server} is host:port
+                    crate::i18n::t("Server: {server}"),
+                    &[("server", &server)],
+                );
+                winui::text(&p, o.x + 12.0, o.y + 22.0, &server_line, ink);
+                let lines = winui::paragraph(
+                    &p,
+                    o.x + 12.0,
+                    o.y + 42.0,
+                    &reason,
+                    winui::ERROR(),
+                    o.x + 458.0,
+                    14.0,
+                );
+                grow_to(ui.ctx(), key, lines, 2);
+                let o2 = o + vec2(0.0, extra);
+                winui::text(
+                    &p,
+                    o2.x + 12.0,
+                    o2.y + 94.0,
+                    // i18n: HTTPS certificate prompt: SHA-256 fingerprint label
+                    crate::i18n::t("SHA-256 fingerprint:"),
+                    ink,
+                );
+                let mut fp_box = fp.clone();
+                let fp_rc = r(o2, 12.0, 102.0, 446.0, 22.0);
+                winui::edit(ui, fp_rc, &mut fp_box, false, false);
+                winui::copyable(ui, fp_rc, "cert-fp-copy", &fp, false);
+                winui::paragraph(
+                    &p,
+                    o2.x + 12.0,
+                    o2.y + 136.0,
+                    crate::i18n::t(
+                        // i18n: HTTPS certificate prompt explanation
+                        "Only continue if you trust this exact server and certificate fingerprint. If its certificate changes later, MDM will ask again.",
+                    ),
+                    ink,
+                    o2.x + 458.0,
+                    13.0,
+                );
+                // i18n: HTTPS certificate prompt buttons (#1964)
+                let [once_at, always_at, cancel_at] = winui::button_row(
+                    &p,
+                    &[
+                        ("Continue once", 148.0, 96.0),
+                        ("Always for this site", 252.0, 124.0),
+                        ("Cancel", 384.0, 74.0),
+                    ],
+                    8.0,
+                    12.0,
+                    190.0,
+                )[..] else {
+                    unreachable!("three buttons")
+                };
+                let once = winui::button_light(
+                    ui,
+                    r(o2, once_at.0, 174.0, once_at.1, 23.0),
+                    "Continue once",
+                    ButtonKind::Normal,
+                    false,
+                )
+                .clicked();
+                let always = winui::button_light(
+                    ui,
+                    r(o2, always_at.0, 174.0, always_at.1, 23.0),
+                    "Always for this site",
+                    ButtonKind::Normal,
+                    false,
+                )
+                .clicked();
+                let cancel = winui::button_light(
+                    ui,
+                    r(o2, cancel_at.0, 174.0, cancel_at.1, 23.0),
+                    "Cancel",
+                    ButtonKind::Default,
+                    false,
+                )
+                .clicked();
+                if cancel || winui::escape_pressed(ui) || winui::enter_pressed(ui) {
+                    Outcome::Closed
+                } else if once {
+                    Outcome::Done(CertChoice::Once)
+                } else if always {
+                    Outcome::Done(CertChoice::Always)
+                } else {
+                    Outcome::Open
+                }
+            },
+        )
     }
 }
