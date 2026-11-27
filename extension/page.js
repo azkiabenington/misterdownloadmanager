@@ -47,9 +47,10 @@
   const onStorage = (changes, area) => {
     if (area === "local" && changes.rules) learn(changes.rules.newValue);
   };
+  // #2025: learn torrent-handler rule on every browser so magnet links can be handed to MDM.
+  ext.storage.local.get({ rules: null }).then((v) => learn(v.rules), () => {});
+  ext.storage.onChanged.addListener(onStorage);
   if (SAFARI) {
-    ext.storage.local.get({ rules: null }).then((v) => learn(v.rules), () => {});
-    ext.storage.onChanged.addListener(onStorage);
     // Safari's background script sees no downloads, so nothing else would ask the app for
     // Options' rules once they are old: changed types, or capture turned back on, would never
     // reach the stored copy this reads. Asked here, it refreshes them when stale (onStorage).
@@ -96,6 +97,13 @@
     return a && /^https?:/i.test(a.href) ? a : null;
   };
 
+  // A magnet link a person clicked, else null (#2025).
+  const magnetLinkOf = (e) => {
+    if (!e.isTrusted || !(e.target instanceof Element)) return null;
+    const a = e.target.closest("a[href]");
+    return a && /^magnet:\?/i.test(a.href) ? a : null;
+  };
+
   // Alt held as the button goes down on a link: said before the click starts any download.
   const press = (e) => {
     if (!e.altKey || e.button > 1) return;
@@ -120,6 +128,22 @@
   };
 
   const note = (e) => {
+    // #2025: plain primary click on a magnet link hands it to MDM when torrent handling is on.
+    if (e.type === "click" && e.button === 0 && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !noTorrents) {
+      const mag = magnetLinkOf(e);
+      if (mag) {
+        e.preventDefault();
+        tell({ type: "magnet", url: mag.href }).then((reply) => {
+          if (reply && reply.taken) return;
+          try {
+            mag.click();
+          } catch {
+            location.href = mag.href;
+          }
+        });
+        return;
+      }
+    }
     const a = linkOf(e);
     if (!a) return;
     if (e.altKey) {
@@ -145,7 +169,7 @@
       removeEventListener("click", note, true);
       removeEventListener("auxclick", note, true);
       removeEventListener("click", follow, false);
-      if (SAFARI) ext.storage.onChanged.removeListener(onStorage);
+      ext.storage.onChanged.removeListener(onStorage);
     },
   };
 })();

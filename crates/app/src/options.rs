@@ -5981,6 +5981,21 @@ fn tabs(ui: &mut Ui, o: Pos2, page: usize) -> Option<usize> {
     let (g, pr) = (tab_row(&p, &G, false), tab_row(&p, &P, false));
     let first_row = page < 5 || page == REMOTE_PAGE;
     let (front, back): (&[_], &[_]) = if first_row { (&g, &pr) } else { (&pr, &g) };
+    let list_rc = winui::rect(Rect::from_min_max(
+        o + vec2(4.0, 5.0),
+        o + vec2(570.0, 46.0),
+    ));
+    let list_id = egui::Id::unique("opt-tab-list");
+    let list_resp = ui.interact(list_rc, list_id, Sense::hover());
+    winui::expose(&list_resp, egui::Role::TabList, "", true, None);
+    ui.ctx().accesskit_node_builder(list_id, |node| {
+        node.set_size_of_set(12);
+    });
+    let mut tabs_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rc)
+            .accessibility_parent(list_id),
+    );
     let mut clicked = None;
     let mut tab = |ui: &mut Ui,
                    (i, label, x0, x1, lx): (usize, &str, f32, f32, f32),
@@ -6005,13 +6020,9 @@ fn tabs(ui: &mut Ui, o: Pos2, page: usize) -> Option<usize> {
             winui::pointer_only()
         };
         let resp = ui.interact(rc, egui::Id::unique(("opt-tab", i)), sense);
-        winui::expose(
-            &resp,
-            egui::Role::Tab,
-            crate::i18n::t(label),
-            true,
-            Some(sel),
-        );
+        const ORDER: [usize; 12] = [0, 1, 2, 3, 4, 11, 5, 6, 7, 8, 9, 10];
+        let pos = ORDER.iter().position(|p| *p == i).unwrap_or(i);
+        winui::expose_tab(&resp, crate::i18n::t(label), sel, pos, ORDER.len());
         let resp = winui::enter_is_not_a_click(ui, resp);
         if resp.clicked() && !sel {
             clicked = Some(i);
@@ -6089,10 +6100,10 @@ fn tabs(ui: &mut Ui, o: Pos2, page: usize) -> Option<usize> {
         winui::show_focus(ui, &resp, rc.shrink(2.0));
     };
     for t in back {
-        tab(ui, *t, 9.0, 22.0, false);
+        tab(&mut tabs_ui, *t, 9.0, 22.0, false);
     }
     for t in front.iter().filter(|t| t.0 != page) {
-        tab(ui, *t, 27.0, 40.0, false);
+        tab(&mut tabs_ui, *t, 27.0, 40.0, false);
     }
     // Page frame (x 6..421, y 45..468) with its shadow, then the selected tab over its top.
     fill(
@@ -6125,7 +6136,7 @@ fn tabs(ui: &mut Ui, o: Pos2, page: usize) -> Option<usize> {
     );
     fill(&p, o.x + 6.0, o.y + 469.0, o.x + 423.0, o.y + 469.0, shadow);
     if let Some(t) = front.iter().find(|t| t.0 == page) {
-        tab(ui, *t, 25.0, 38.0, true);
+        tab(&mut tabs_ui, *t, 25.0, 38.0, true);
     }
     clicked
 }

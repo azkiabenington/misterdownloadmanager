@@ -141,6 +141,8 @@ pub enum Member {
     Waiting,
     /// Stopped by hand while the queue runs: left alone until started again (#341).
     Held,
+    /// Waiting because its site refused a download with a bot check (#2024).
+    Rested,
     Running,
     Complete,
     /// Failed `tries` times, last at `at`.
@@ -148,6 +150,52 @@ pub enum Member {
         at: Instant,
         tries: u32,
     },
+}
+
+/// Growing cooldowns (`2m`, `5m`, `15m`, `30m`) per site after `Error::BotCheck` (#2024).
+pub const BOT_CHECK_BACKOFFS: [Duration; 4] = [
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(900),
+    Duration::from_secs(1800),
+];
+
+/// Per-site cooldown tracking when a site's bot check refuses a download (#2024).
+#[derive(Default, Clone, Debug)]
+pub struct SiteRest {
+    entries: std::collections::HashMap<String, (Instant, usize)>,
+}
+
+impl SiteRest {
+    /// Record a bot-check refusal for `site` at `now` and return the cooldown duration.
+    pub fn record_bot_check(&mut self, site: &str, now: Instant) -> Duration {
+        let key = site.to_ascii_lowercase();
+        let strikes = self.entries.get(&key).map_or(0, |&(_, n)| n);
+        let backoff = BOT_CHECK_BACKOFFS[strikes.min(BOT_CHECK_BACKOFFS.len() - 1)];
+        self.entries.insert(key, (now + backoff, strikes + 1));
+        backoff
+    }
+
+    /// When `site` is still resting at `now`, returns the wake-up instant.
+    pub fn until(&self, site: &str, now: Instant) -> Option<Instant> {
+        let key = site.to_ascii_lowercase();
+        self.entries
+            .get(&key)
+            .and_then(|&(until, _)| (until > now).then_some(until))
+    }
+
+    /// Clear `site`'s rest (e.g., when a file from `site` finishes or user retries manually).
+    pub fn clear(&mut self, site: &str) {
+        self.entries.remove(&site.to_ascii_lowercase());
+    }
+
+    /// Earliest future wake-up across all resting sites.
+    pub fn next_wakeup(&self, now: Instant) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter_map(|&(until, _)| (until > now).then_some(until))
+            .min()
+    }
 }
 
 /// The ids to start now: in queue order, up to `files_at_once` running at once. Failed files
@@ -170,7 +218,7 @@ pub fn to_start(q: &Queue, member: impl Fn(u64) -> Member, now: Instant) -> Vec<
                 q.schedule.retries.is_none_or(|max| tries < max)
                     && now.duration_since(at) >= RETRY_DELAY
             }
-            Member::Running | Member::Complete | Member::Held => false,
+            Member::Running | Member::Complete | Member::Held | Member::Rested => false,
         };
         if ready {
             out.push(*id);
@@ -186,7 +234,7 @@ pub fn finished(q: &Queue, member: impl Fn(u64) -> Member) -> bool {
     q.items.iter().all(|id| match member(*id) {
         Member::Complete => true,
         Member::Failed { tries, .. } => q.schedule.retries.is_some_and(|max| tries >= max),
-        Member::Waiting | Member::Held | Member::Running => false,
+        Member::Waiting | Member::Held | Member::Rested | Member::Running => false,
     })
 }
 
@@ -309,5 +357,50 @@ mod tests {
             !crossed(eleven_pm, 1_800, 84_600, Less),
             "0:30 back to 23:30 the day before passed nothing"
         );
+    }
+
+    #[test]
+    fn bot_check_rest_grows_skips_site_and_keeps_queue_alive() {
+        let mut rest = SiteRest::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            rest.record_bot_check("Example.com", t0),
+            BOT_CHECK_BACKOFFS[0]
+        );
+        assert_eq!(
+            rest.until("example.com", t0),
+            Some(t0 + BOT_CHECK_BACKOFFS[0])
+        );
+        assert_eq!(
+            rest.record_bot_check("example.com", t0),
+            BOT_CHECK_BACKOFFS[1]
+        );
+        assert_eq!(
+            rest.record_bot_check("example.com", t0),
+            BOT_CHECK_BACKOFFS[2]
+        );
+        assert_eq!(
+            rest.record_bot_check("example.com", t0),
+            BOT_CHECK_BACKOFFS[3]
+        );
+        assert_eq!(
+            rest.record_bot_check("example.com", t0),
+            BOT_CHECK_BACKOFFS[3]
+        );
+        assert_eq!(rest.next_wakeup(t0), Some(t0 + BOT_CHECK_BACKOFFS[3]));
+
+        let st = |id| {
+            if id == 1 {
+                Member::Rested
+            } else {
+                Member::Waiting
+            }
+        };
+        assert_eq!(to_start(&q(2, &[1, 2]), st, t0), vec![2]);
+        assert!(to_start(&q(2, &[1]), st, t0).is_empty());
+        assert!(!finished(&q(1, &[1]), st));
+
+        rest.clear("EXAMPLE.COM");
+        assert_eq!(rest.until("example.com", t0), None);
     }
 }

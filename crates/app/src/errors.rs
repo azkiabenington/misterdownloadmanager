@@ -389,6 +389,11 @@ fn refusal(r: &Refusal) -> String {
             t("{site} didn't give the file this time: try again in a moment"),
             &[("site", &ltr(site))],
         ),
+        Refusal::NotFound { site } => fmt(
+            // i18n: a download's error: a file host reported that the file no longer exists or was removed; {site} = the site's name (MediaFire)
+            t("this {site} file no longer exists or was removed"),
+            &[("site", &ltr(site))],
+        ),
         Refusal::Service { service, fault } => self::service(service, fault),
     }
 }

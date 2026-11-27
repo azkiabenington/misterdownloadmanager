@@ -905,6 +905,13 @@ impl Default for Settings {
     }
 }
 
+/// Portable versioned wrapper for exported settings (#1891).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettingsExport {
+    pub version: u32,
+    pub settings: Settings,
+}
+
 impl Settings {
     /// #1058: Torrent settings' switch as the user chose it, for a list that never decided it
     /// (None): ticked in an earlier version (a saved true was the user's), else what the
@@ -1020,6 +1027,112 @@ impl Settings {
     /// Options → Archives' passwords, in the order they are tried.
     pub fn archive_password_list(&self) -> Vec<String> {
         password_lines(&self.archive_passwords)
+    }
+
+    /// Clear all credential/secret fields so exported settings never contain passwords,
+    /// API keys, keychain references, or machine-bound sealed blobs (#1891).
+    pub fn scrub_secrets(&mut self) {
+        self.proxy_pass.clear();
+        self.archive_passwords.clear();
+        for a in &mut self.debrid_accounts {
+            a.secret.clear();
+        }
+        for (_, _, pw) in &mut self.site_logins {
+            pw.clear();
+        }
+        for r in &mut self.site_rules {
+            r.proxy_pass.clear();
+        }
+    }
+
+    /// Serialize settings as portable JSON with all secrets omitted (#1891).
+    pub fn export_json(&self) -> Result<String, serde_json::Error> {
+        let mut settings = self.clone();
+        settings.scrub_secrets();
+        serde_json::to_string_pretty(&SettingsExport {
+            version: 1,
+            settings,
+        })
+    }
+
+    /// Import settings from JSON, scrubbing any foreign secret tokens and preserving local
+    /// secrets where account/login identities match (#1891). Returns the number of entries
+    /// whose passwords/keys are missing and need re-entering.
+    pub fn import_json(&mut self, json: &str) -> Result<usize, String> {
+        let mut imported = if let Ok(env) = serde_json::from_str::<SettingsExport>(json) {
+            if env.version != 1 {
+                return Err(format!(
+                    "unsupported settings export version {}",
+                    env.version
+                ));
+            }
+            env.settings
+        } else {
+            serde_json::from_str::<Settings>(json).map_err(|e| e.to_string())?
+        };
+        imported.scrub_secrets();
+
+        // Preserve local secrets when identities match; count entries missing secrets.
+        let mut missing = 0usize;
+        if !imported.proxy_user.is_empty() {
+            if imported.proxy_host == self.proxy_host
+                && imported.proxy_port == self.proxy_port
+                && imported.proxy_user == self.proxy_user
+                && !self.proxy_pass.is_empty()
+            {
+                imported.proxy_pass = self.proxy_pass.clone();
+            } else {
+                missing += 1;
+            }
+        }
+        if !self.archive_passwords.is_empty() {
+            imported.archive_passwords = self.archive_passwords.clone();
+        }
+        for a in &mut imported.debrid_accounts {
+            if let Some(prev) = self.debrid_accounts.iter().find(|p| {
+                (p.id == a.id || (p.service == a.service && p.user == a.user))
+                    && !p.secret.is_empty()
+            }) {
+                a.secret = prev.secret.clone();
+            } else {
+                missing += 1;
+            }
+        }
+        for (site, user, pw) in &mut imported.site_logins {
+            if let Some((_, _, prev)) = self
+                .site_logins
+                .iter()
+                .find(|(s, u, p)| s == site && u == user && !p.is_empty())
+            {
+                *pw = prev.clone();
+            } else {
+                missing += 1;
+            }
+        }
+        for r in &mut imported.site_rules {
+            if !r.proxy_user.is_empty() {
+                if let Some(prev) = self.site_rules.iter().find(|p| {
+                    p.site == r.site
+                        && p.proxy == r.proxy
+                        && p.proxy_user == r.proxy_user
+                        && !p.proxy_pass.is_empty()
+                }) {
+                    r.proxy_pass = prev.proxy_pass.clone();
+                } else {
+                    missing += 1;
+                }
+            }
+        }
+        // Keep machine-local window geometry if the imported copy omitted it.
+        if imported.window.is_none() {
+            imported.window = self.window;
+            imported.window_maximized = self.window_maximized;
+        }
+        if imported.drop_target_pos.is_none() {
+            imported.drop_target_pos = self.drop_target_pos;
+        }
+        *self = imported;
+        Ok(missing)
     }
 
     /// `password` first in that list (added, or moved up): it opened an archive, or the user
@@ -2843,6 +2956,78 @@ pub(crate) mod sealed {
             s.remove_trusted_cert(0);
             assert!(s.trusted_certs.is_empty());
             assert!(s.cli_net().trusted_certs.is_empty());
+        }
+
+        #[test]
+        fn export_and_import_settings_omit_foreign_secrets_and_preserve_matching_local_ones() {
+            let mut s = crate::settings::Settings {
+                max_connections: 12,
+                proxy_host: "127.0.0.1".into(),
+                proxy_port: "8080".into(),
+                proxy_user: "alice".into(),
+                proxy_pass: "secret-proxy".into(),
+                archive_passwords: "pw1\npw2".into(),
+                site_logins: vec![("example.com".into(), "bob".into(), "secret-login".into())],
+                ..Default::default()
+            };
+            s.debrid_accounts.push(crate::settings::DebridAccount {
+                id: 7,
+                service: mdm_debrid::ServiceKind::RealDebrid,
+                user: "rd-user".into(),
+                state: String::new(),
+                secret: "rd-token".into(),
+                enabled: true,
+            });
+            s.site_rules.push(mdm_ipc::siterules::SiteRule {
+                site: "dl.example".into(),
+                proxy_user: "carol".into(),
+                proxy_pass: "rule-pass".into(),
+                ..Default::default()
+            });
+
+            let json = s.export_json().expect("export json");
+            for secret in [
+                "secret-proxy",
+                "pw1",
+                "secret-login",
+                "rd-token",
+                "rule-pass",
+            ] {
+                assert!(!json.contains(secret), "secret leaked: {secret}");
+            }
+
+            // Importing back into the same machine preserves matching local secrets.
+            let mut same = s.clone();
+            same.max_connections = 4;
+            let missing = same.import_json(&json).expect("import json");
+            assert_eq!(same.max_connections, 12);
+            assert_eq!(missing, 0);
+            assert_eq!(same.proxy_pass, "secret-proxy");
+            assert_eq!(same.archive_passwords, "pw1\npw2");
+            assert_eq!(same.site_logins[0].2, "secret-login");
+            assert_eq!(same.debrid_accounts[0].secret, "rd-token");
+            assert_eq!(same.site_rules[0].proxy_pass, "rule-pass");
+
+            // Importing onto a fresh machine keeps secrets empty and reports missing count.
+            let mut fresh = crate::settings::Settings::default();
+            let missing_fresh = fresh.import_json(&json).expect("import onto fresh");
+            assert_eq!(fresh.max_connections, 12);
+            assert_eq!(missing_fresh, 4);
+            assert!(fresh.proxy_pass.is_empty());
+
+            // Injected keychain/sealed tokens in an untrusted JSON file are scrubbed.
+            let injected = json.replace(
+                "\"proxy_pass\": \"\"",
+                "\"proxy_pass\": \"keychain:stolen\"",
+            );
+            let mut clean = crate::settings::Settings::default();
+            clean.import_json(&injected).expect("scrubs injected");
+            assert!(clean.proxy_pass.is_empty());
+            assert!(
+                clean
+                    .import_json("{\"version\":99,\"settings\":{}}")
+                    .is_err()
+            );
         }
     }
 }

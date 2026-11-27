@@ -165,6 +165,10 @@ pub struct Scheduler {
     /// The files picked with Ctrl / Shift (their ids), and the row a Shift-click counts from.
     files_marked: std::collections::HashSet<u64>,
     files_anchor: Option<usize>,
+    /// Drag-to-reorder state for the files list (#1934): pressed row & start position, and whether
+    /// pointer movement passed the drag threshold.
+    files_drag: Option<(usize, Pos2)>,
+    files_dragging: bool,
     /// Each queue's downloads as the app last had them ([`Scheduler::sync_items`]).
     base: std::collections::HashMap<String, Vec<u64>>,
     focus: Focus,
@@ -237,6 +241,8 @@ impl Scheduler {
             files_rows: Default::default(),
             files_marked: Default::default(),
             files_anchor: None,
+            files_drag: None,
+            files_dragging: false,
             focus: Focus::default(),
             naming: None,
             deleting: None,
@@ -251,6 +257,8 @@ impl Scheduler {
         self.selected = q.min(self.queues.len().saturating_sub(1));
         self.tab = if files { Tab::Files } else { Tab::Schedule };
         self.files_rows.selected = None;
+        self.files_drag = None;
+        self.files_dragging = false;
     }
 
     /// Ask for a new queue's name (Create new queue in a right-click menu).
@@ -620,6 +628,8 @@ impl Scheduler {
         if let Some(i) = ev.picked {
             self.selected = i;
             self.files_rows = Default::default();
+            self.files_drag = None;
+            self.files_dragging = false;
             // Another queue: its own date, not this one's calendar left open over it.
             close_pickers(ui.ctx(), &mut self.focus);
         }
@@ -1231,6 +1241,100 @@ impl Scheduler {
         if ev.focused {
             self.files_rows
                 .type_to(ui, "sched-files", rows.len(), |i| rows[i].file_name.clone());
+        }
+
+        // Drag-to-reorder queue files (#1934).
+        let body_screen = winui::rect(body);
+        let (primary_down, primary_pressed, pointer_pos, escape) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.pointer.interact_pos(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if primary_pressed
+            && !mods.shift
+            && !mods.command
+            && let Some(pos) = pointer_pos
+            && body_screen.contains(pos)
+            && !rows.is_empty()
+        {
+            let hit = self.files_rows.first as isize
+                + ((pos.y - body_screen.top()) / 17.0).floor() as isize;
+            if hit >= 0 && (hit as usize) < rows.len() {
+                self.files_drag = Some((hit as usize, pos));
+                self.files_dragging = false;
+            }
+        }
+        if escape {
+            self.files_drag = None;
+            self.files_dragging = false;
+        } else if let Some((start_row, start_pos)) = self.files_drag {
+            if primary_down {
+                if let Some(pos) = pointer_pos {
+                    if !self.files_dragging && (pos.y - start_pos.y).abs() >= 4.0 {
+                        self.files_dragging = true;
+                        if let Some(row_item) = rows.get(start_row)
+                            && !self.files_marked.contains(&row_item.id)
+                        {
+                            self.files_marked = [row_item.id].into();
+                            self.files_rows.selected = Some(start_row);
+                            self.files_anchor = Some(start_row);
+                        }
+                    }
+                    if self.files_dragging {
+                        let drop_before = (self.files_rows.first as f32
+                            + ((pos.y - body_screen.top()) / 17.0).round())
+                        .clamp(0.0, rows.len() as f32)
+                            as usize;
+                        let line_y = body_screen.top()
+                            + (drop_before as f32 - self.files_rows.first as f32) * 17.0;
+                        let line_clip = p.with_clip_rect(body_screen);
+                        line_clip.line_segment(
+                            [
+                                pos2(body_screen.left(), line_y),
+                                pos2(body_screen.right(), line_y),
+                            ],
+                            egui::Stroke::new(2.0, winui::ROW_SELECTED()),
+                        );
+                    }
+                }
+            } else {
+                if self.files_dragging
+                    && let Some(pos) = pointer_pos
+                    && !rows.is_empty()
+                {
+                    let drop_before = (self.files_rows.first as f32
+                        + ((pos.y - body_screen.top()) / 17.0).round())
+                    .clamp(0.0, rows.len() as f32) as usize;
+                    let drag_marks: Vec<bool> = rows
+                        .iter()
+                        .map(|r| self.files_marked.contains(&r.id))
+                        .collect();
+                    let moved = reorder_marked(&drag_marks, drop_before);
+                    let identity: Vec<usize> = (0..rows.len()).collect();
+                    if moved != identity {
+                        let q = &mut self.queues[self.selected];
+                        let qpos: Vec<usize> = rows
+                            .iter()
+                            .filter_map(|r| q.items.iter().position(|x| *x == r.id))
+                            .collect();
+                        if qpos.len() == rows.len() {
+                            for (p, j) in qpos.iter().zip(&moved) {
+                                q.items[*p] = rows[*j].id;
+                            }
+                            let at = |r: Option<usize>| {
+                                r.and_then(|r| moved.iter().position(|j| *j == r))
+                            };
+                            self.files_rows.selected = at(self.files_rows.selected);
+                            self.files_anchor = at(self.files_anchor);
+                        }
+                    }
+                }
+                self.files_drag = None;
+                self.files_dragging = false;
+            }
         }
 
         // Move down, move up, remove from the queue.
@@ -2298,6 +2402,30 @@ fn move_marked(marks: &[bool], up: bool) -> Vec<usize> {
     order
 }
 
+/// Reorder indices `0..marks.len()` by dragging all marked rows before `drop_before` (#1934).
+fn reorder_marked(marks: &[bool], drop_before: usize) -> Vec<usize> {
+    let n = marks.len();
+    let drop_before = drop_before.min(n);
+    let mut moving = Vec::new();
+    let mut staying = Vec::new();
+    let mut insert_at = 0;
+    for (i, &m) in marks.iter().enumerate() {
+        if m {
+            moving.push(i);
+        } else {
+            if i < drop_before {
+                insert_at += 1;
+            }
+            staying.push(i);
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    out.extend_from_slice(&staying[..insert_at]);
+    out.extend_from_slice(&moving);
+    out.extend_from_slice(&staying[insert_at..]);
+    out
+}
+
 fn merge_items(base: &[u64], draft: &[u64], live: &[u64]) -> Vec<u64> {
     let mut out: Vec<u64> = draft
         .iter()
@@ -2435,5 +2563,26 @@ mod tests {
             add_months(jan31, -2),
             NaiveDate::from_ymd_opt(2025, 11, 30).unwrap()
         );
+    }
+
+    #[test]
+    fn reorder_marked_moves_single_and_multiple_rows_to_drop_target() {
+        // Single item moved down past index 3.
+        assert_eq!(
+            reorder_marked(&[true, false, false, false], 3),
+            vec![1, 2, 0, 3]
+        );
+        // Single item moved up to top.
+        assert_eq!(
+            reorder_marked(&[false, false, true, false], 0),
+            vec![2, 0, 1, 3]
+        );
+        // Non-contiguous selection dragged to end.
+        assert_eq!(
+            reorder_marked(&[true, false, true, false], 4),
+            vec![1, 3, 0, 2]
+        );
+        // Dropping on own slot is a no-op.
+        assert_eq!(reorder_marked(&[false, true, false], 1), vec![0, 1, 2]);
     }
 }

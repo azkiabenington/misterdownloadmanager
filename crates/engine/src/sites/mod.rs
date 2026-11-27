@@ -7,7 +7,7 @@ pub mod archive;
 pub mod gdrive;
 mod gofile;
 mod lulustream;
-mod mediafire;
+pub mod mediafire;
 mod rapidgator;
 
 use url::Url;
@@ -31,6 +31,8 @@ pub enum Refusal {
     /// A site kept answering its download form with the form again (`site`, its name): it didn't
     /// give the file this time, and asking again in a moment usually does (LuluStream's).
     NotTaken { site: String },
+    /// The file no longer exists on `site` (e.g., MediaFire API error 110/111).
+    NotFound { site: String },
     /// A service account's refusal to unlock the link (#44, `crate::unlock`).
     Service {
         service: String,
@@ -64,6 +66,9 @@ impl std::fmt::Display for Refusal {
                 f,
                 "{site} didn't give the file this time: try again in a moment"
             ),
+            Refusal::NotFound { site } => {
+                write!(f, "this {site} file no longer exists or was removed")
+            }
             Refusal::Service { service, fault } => write!(f, "{service}: {fault}"),
         }
     }

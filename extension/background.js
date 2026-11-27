@@ -1241,6 +1241,36 @@ const SENT_HEADERS = ["referer", "origin", "cookie"];
 const sentWith = new Map();
 const SENT_MAX = 512;
 const SENT_TYPES = { urls: ["<all_urls>"], types: ["xmlhttprequest", "media", "other"] };
+// #1540: live Cookie headers sent by the browser (partitioned or redirect-set cookies that
+// cookies.getAll may miss), keyed by incognito + cookieStoreId + URL so private/container
+// sessions stay strictly isolated.
+const sentCookies = new Map();
+const SENT_COOKIE_MAX = 128;
+const SENT_COOKIE_TTL_MS = 60_000;
+function sentCookieKey(url, { incognito, storeId }) {
+  return `${incognito ? "1" : "0"}|${storeId || ""}|${url}`;
+}
+function rememberSentCookie(d, cookie) {
+  if (!cookie || !d.url) return;
+  const now = Date.now();
+  for (const [k, v] of sentCookies) {
+    if (now - v.at > SENT_COOKIE_TTL_MS) sentCookies.delete(k);
+  }
+  const key = sentCookieKey(d.url, { incognito: Boolean(d.incognito), storeId: d.cookieStoreId });
+  sentCookies.delete(key);
+  sentCookies.set(key, { cookie, at: now });
+  while (sentCookies.size > SENT_COOKIE_MAX) sentCookies.delete(sentCookies.keys().next().value);
+}
+function takeSentCookies(url, ctx) {
+  const key = sentCookieKey(url, ctx);
+  const hit = sentCookies.get(key);
+  if (!hit) return "";
+  if (Date.now() - hit.at > SENT_COOKIE_TTL_MS) {
+    sentCookies.delete(key);
+    return "";
+  }
+  return hit.cookie;
+}
 if (ext.webRequest && ext.webRequest.onSendHeaders) {
   try {
     ext.webRequest.onSendHeaders.addListener(
@@ -1251,13 +1281,15 @@ if (ext.webRequest && ext.webRequest.onSendHeaders) {
           const name = String(h.name).toLowerCase();
           if (SENT_HEADERS.includes(name) && typeof h.value === "string" && h.value) sent[name] = h.value;
         }
+        if (sent.cookie) rememberSentCookie(d, sent.cookie);
+        if (d.type === "main_frame" || d.type === "sub_frame") return;
         // A redirect's next request is the one answered.
         sentWith.delete(d.requestId);
         if (Object.keys(sent).length) sentWith.set(d.requestId, sent);
         // Requests never answered (cancelled, failed before an answer) don't pile up.
         while (sentWith.size > SENT_MAX) sentWith.delete(sentWith.keys().next().value);
       },
-      SENT_TYPES,
+      { urls: ["<all_urls>"], types: ["main_frame", "sub_frame", "xmlhttprequest", "media", "other"] },
       // Chromium shows a request's Referer, Origin and Cookie to extensions that ask for its
       // extra headers only; Firefox shows them all and knows no such option.
       FIREFOX ? ["requestHeaders"] : ["requestHeaders", "extraHeaders"],
@@ -2124,10 +2156,28 @@ async function mediaDownload(tabId, url) {
 
 // Cookies from the store the download belongs to, never another: Firefox names it on the
 // download (private windows and containers each have their own); Chrome's incognito store is "1".
-async function cookiesFor(url, { incognito, storeId }) {
+// Also includes CHIPS partitioned cookies when `topLevelSite` is known (#1540).
+async function cookiesFor(url, { incognito, storeId, topLevelSite }) {
   try {
     const query = storeId ? { url, storeId } : incognito ? { url, storeId: "1" } : { url };
-    return (await ext.cookies.getAll(query)) || [];
+    const list = (await ext.cookies.getAll(query)) || [];
+    if (topLevelSite) {
+      try {
+        const partitioned = await ext.cookies.getAll({ ...query, partitionKey: { topLevelSite } });
+        if (Array.isArray(partitioned) && partitioned.length) {
+          const seen = new Set(list.map((c) => c.name));
+          for (const c of partitioned) {
+            if (!seen.has(c.name)) {
+              seen.add(c.name);
+              list.push(c);
+            }
+          }
+        }
+      } catch {
+        // Older browsers or Firefox without partitionKey support.
+      }
+    }
+    return list;
   } catch {
     return [];
   }
@@ -2137,8 +2187,35 @@ function header(list) {
   return list.map((c) => `${c.name}=${c.value}`).join("; ");
 }
 
+function mergeCookieHeader(apiHeader, liveHeader) {
+  if (!liveHeader) return apiHeader || "";
+  if (!apiHeader) return liveHeader;
+  const parts = apiHeader.split(";").map((s) => s.trim()).filter(Boolean);
+  const seen = new Set(parts.map((p) => p.split("=")[0].trim()));
+  for (const pair of liveHeader.split(";").map((s) => s.trim()).filter(Boolean)) {
+    const name = pair.split("=")[0].trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      parts.push(pair);
+    }
+  }
+  return parts.join("; ");
+}
+
+function topLevelOrigin(pageOrRef) {
+  if (!pageOrRef) return "";
+  try {
+    const u = new URL(pageOrRef);
+    return /^https?:$/i.test(u.protocol) ? u.origin : "";
+  } catch {
+    return "";
+  }
+}
+
 async function cookieHeader(url, ctx) {
-  return header(await cookiesFor(url, ctx));
+  const fromApi = header(await cookiesFor(url, ctx));
+  const live = takeSentCookies(url, ctx);
+  return mergeCookieHeader(fromApi, live);
 }
 
 // For yt-dlp, which may ask another host of the site than the page's (a YouTube Music page is
@@ -2477,12 +2554,18 @@ async function pageOf(item, urls) {
 // rules (file types, excluded sites) don't apply; the host checks them for everything else.
 // `page`: the web page it was started from (`pageOf`).
 async function handOff(d) {
+  const topLevelSite = topLevelOrigin(d.page || d.referrer);
+  const ctx = { ...d, topLevelSite };
+  const cookies = await cookieHeader(d.url, ctx);
+  const hasFinal = Boolean(d.finalUrl && d.finalUrl !== d.url);
+  const finalCookies = hasFinal ? await cookieHeader(d.finalUrl, ctx) : "";
   const message = {
     url: d.url,
-    finalUrl: d.finalUrl && d.finalUrl !== d.url ? d.finalUrl : "",
+    finalUrl: hasFinal ? d.finalUrl : "",
     referrer: d.referrer || "",
     ...(d.page && /^https?:\/\//i.test(d.page) && d.page.length <= URL_MAX ? { pageUrl: d.page } : {}),
-    cookies: await cookieHeader(d.url, d),
+    cookies,
+    ...(finalCookies && finalCookies !== cookies ? { finalCookies } : {}),
     filename: d.filename || "",
     // The browser's name is only its address's guess (#948, `addressNamed`): the host checks
     // Options' file types by it, and MDM names the file from the server's own answer.
@@ -3421,8 +3504,8 @@ async function menuClicked(info, tab) {
       if (!reply.ok && reply.why !== "options") explain(reply.why);
       return;
     }
-    // ftp links too: browsers no longer download them, MDM does.
-    if (!url || !/^(https?|ftps?|ftpes):/i.test(url)) return;
+    // ftp and magnet links too (#2025): browsers no longer download ftp themselves, and MDM handles magnets.
+    if (!url || !/^(https?|ftps?|ftpes|magnet):/i.test(url)) return;
     const reply = await handOff({ url, referrer: info.pageUrl, page: info.pageUrl, incognito, storeId, explicit: true });
     if (!reply.ok) explain(reply.why);
     return;
@@ -3817,6 +3900,19 @@ async function pageMessage(m, sender) {
   if (m.type === "link" && typeof m.url === "string") {
     const name = typeof m.name === "string" ? m.name.split(/[\\/]/).pop().slice(0, 255) : "";
     return link(m.url, page || "", Boolean(tab.incognito), name);
+  }
+  // #2025: magnet links clicked in the page go straight to MDM when torrent handling is enabled.
+  if (m.type === "magnet" && typeof m.url === "string" && /^magnet:\?/i.test(m.url)) {
+    const { paused } = await ext.storage.local.get({ paused: false });
+    if (paused) return { taken: false };
+    const r = await currentRules();
+    if (!r || r.torrents === false) return { taken: false };
+    const reply = await download("file", {
+      url: m.url,
+      ...(page ? { referrer: page } : {}),
+      ...(tab.incognito ? { private: true } : {}),
+    });
+    return { taken: Boolean(reply && reply.ok) };
   }
   // Safari's page.js, at each page: the rules it holds links by, refreshed when old (see `link`).
   if (m.type === "rules") {

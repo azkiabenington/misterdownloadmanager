@@ -131,6 +131,9 @@ pub struct Options {
     /// the address's cookies and logins going only if it is the same site (`scoped_headers`).
     /// Never for a form's POST (its body goes where it was given) or through a service account.
     pub browser_final: Option<Url>,
+    /// Cookies for `browser_final` when redirects ended on another host or used partitioned
+    /// storage (#1540).
+    pub final_cookies: Option<String>,
     /// How often resume state is saved (IDM: "several times per minute").
     pub save_interval: Duration,
     /// Speed limit for this download, bytes/s (IDM's limiter is per file). None = unlimited.
@@ -296,6 +299,7 @@ impl Default for Options {
             agent_fallback: None,
             own_agent: None,
             browser_final: None,
+            final_cookies: None,
             save_interval: Duration::from_secs(2),
             speed_limit: None,
             verify_overlap: 64,
@@ -745,15 +749,17 @@ impl AsGet {
 /// stops at 10): download links often go through a tracker, a mirror picker and a CDN.
 const MAX_REDIRECTS: usize = 20;
 
-/// A GET's redirects, followed up to `MAX_REDIRECTS`, except one between two of a site's own
-/// hosts (`sites::same_party`: Drive's `open?id=` to Docs): reqwest would drop the user's cookies
-/// there, so it is left to `get`, which follows it with them.
+/// A GET's redirects, followed up to `MAX_REDIRECTS`, except same-host or same-party hops
+/// (`sites::same_party`): reqwest drops cookies set on redirects (`Set-Cookie`), so `get`
+/// follows those hops itself and carries cookies forward (#1540).
 fn get_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        let party_hop = attempt.previous().last().is_some_and(|from| {
-            from.host_str() != attempt.url().host_str() && sites::same_party(from, attempt.url())
+        let keep_cookies = attempt.previous().last().is_some_and(|from| {
+            (from.host_str() == attempt.url().host_str()
+                && from.port_or_known_default() == attempt.url().port_or_known_default())
+                || sites::same_party(from, attempt.url())
         });
-        if party_hop {
+        if keep_cookies {
             attempt.stop()
         } else {
             reqwest::redirect::Policy::limited(MAX_REDIRECTS).redirect(attempt)
@@ -1040,6 +1046,36 @@ pub async fn probe_kept(
         None => (url.clone(), headers),
     };
     let seen = Arc::new(crate::server::ServerSeen::default());
+    // #2029: MediaFire's public API gives the real file name, size, and missing-file status
+    // before falling back to HTML page scraping.
+    let mf_info = if unlocked.is_none()
+        && opts.post.is_none()
+        && let Some(api_url) = sites::mediafire::api_info_url(&target)
+        && let Ok(api_client) = client(opts, &api_url, &as_get, &seen)
+    {
+        match tokio::time::timeout(Duration::from_secs(10), api_client.get(api_url).send()).await {
+            Ok(Ok(resp)) if resp.status() == StatusCode::OK => {
+                if let Ok(bytes) = resp.bytes().await
+                    && bytes.len() <= 64 * 1024
+                {
+                    match sites::mediafire::parse_api_info(&bytes) {
+                        sites::mediafire::ApiInfoOutcome::NotFound => {
+                            return Err(Error::Refused(Refusal::NotFound {
+                                site: "MediaFire".to_owned(),
+                            }));
+                        }
+                        sites::mediafire::ApiInfoOutcome::Found(info) => Some(info),
+                        sites::mediafire::ApiInfoOutcome::Fallback => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     // #1422: MDM's own name, when the site's bot check let only it through earlier this
     // session: asked so at once; otherwise the last try, after the browser-like connection.
     let own = own_agent(opts, &headers).filter(|_| unlocked.is_none());
@@ -1196,10 +1232,18 @@ pub async fn probe_kept(
     } else {
         (body, None)
     };
-    let file_name = name_for(&head, sniffed, unlocked.as_ref(), opts);
+    let cd_present = header_text(&head.headers, header::CONTENT_DISPOSITION).is_some();
+    let file_name =
+        if !cd_present && let Some(mf) = mf_info.as_ref().filter(|m| !m.filename.is_empty()) {
+            mf.filename.clone()
+        } else {
+            name_for(&head, sniffed, unlocked.as_ref(), opts)
+        };
     let info = ProbeInfo {
         final_url,
-        size: size.or(unlocked.as_ref().and_then(|u| u.size)),
+        size: size
+            .or_else(|| mf_info.as_ref().and_then(|m| m.size))
+            .or(unlocked.as_ref().and_then(|u| u.size)),
         file_name,
         server: seen.get(),
         web_page: is_web_page(&head.headers) && !named(&head.headers),
@@ -2463,7 +2507,12 @@ async fn run_fresh(
                     other.host_str().unwrap_or("?"),
                 ));
                 let mut again = as_given;
-                let headers = scoped_headers(&asked, &target, &other);
+                let mut headers = scoped_headers(&asked, &target, &other);
+                if let Some(fc) = opts.final_cookies.as_deref()
+                    && let Ok(val) = HeaderValue::from_str(fc)
+                {
+                    headers.insert(header::COOKIE, val);
+                }
                 match ask.at(&mut again, &other, &headers).await {
                     Ok((client1, Ok(answer), as_mdm)) => {
                         (opts, client0, first, asked_as_mdm) = (again, client1, Ok(answer), as_mdm);
@@ -4236,14 +4285,19 @@ async fn get(
         let resp = cancellable(cancel, async { Ok(req.send().await?) }).await?;
         let took = asked.elapsed();
         let from = resp.url().clone();
-        // A redirect between a site's own hosts, which the client leaves (`get_policy`): followed
-        // here, the user's credentials and the cookies it sets going on.
+        // A redirect on the same host or between a site's own hosts, which the client leaves
+        // (`get_policy`): followed here so `Set-Cookie` and the user's credentials carry forward
+        // (#1540).
         if post.is_none()
             && resp.status().is_redirection()
             && party_hops < MAX_REDIRECTS
             && let Some(next) = header_str(resp.headers(), header::LOCATION)
                 .and_then(|l| from.join(l).ok())
-                .filter(|next| sites::same_party(&from, next))
+                .filter(|next| {
+                    (from.host_str() == next.host_str()
+                        && from.port_or_known_default() == next.port_or_known_default())
+                        || sites::same_party(&from, next)
+                })
         {
             headers = scoped_headers(&scoped_headers(&headers, &url, &from), &from, &next);
             if !(from.scheme() == "https" && next.scheme() != "https") {
@@ -7270,5 +7324,51 @@ mod tests {
                 "{old} -> {target}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn get_carries_set_cookie_across_same_host_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if step == 0 {
+                    sock.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /final\r\nSet-Cookie: tok=abc; Path=/\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                } else if req.to_ascii_lowercase().contains("cookie: tok=abc") {
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .unwrap();
+                } else {
+                    sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}/start")).unwrap();
+        let opts = Options::default();
+        let client = client(&opts, &url, &AsGet::default(), &Default::default()).unwrap();
+        let (resp, _, _) = get(
+            &client,
+            url,
+            HeaderMap::new(),
+            None,
+            false,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        server.await.unwrap();
     }
 }

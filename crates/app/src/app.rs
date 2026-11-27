@@ -502,6 +502,9 @@ enum Cmd {
     Import {
         ef2: bool,
     },
+    /// Tasks → Export / Import → Settings (#1891).
+    ExportSettings,
+    ImportSettings,
     /// Download again from the start (File menu, right-click), after asking.
     Redownload,
     /// Move the file or rename it (right-click, Ctrl+M).
@@ -1538,6 +1541,8 @@ pub struct App {
     confirm_category_delete: Option<dialogs::DeleteCategory>,
     /// File Properties windows, one per download.
     properties: Vec<crate::properties::Properties>,
+    /// Refresh download address waiting dialog (#1744).
+    refresh_wait: Option<dialogs::RefreshWait>,
     /// Verify checksum windows, one per download.
     checksums: Vec<crate::checksum::ChecksumDialog>,
     batch: Option<crate::batch::Batch>,
@@ -1766,6 +1771,8 @@ pub struct App {
     queues: Vec<Queue>,
     /// Failure time and count per download, for queue retries.
     failures: HashMap<u64, (Instant, u32)>,
+    /// Per-site cooldowns after bot-check refusals (#2024).
+    site_rest: queue::SiteRest,
     /// MDM's own helpers kept up to date while it runs (#1544).
     keeper: crate::helpers::Keeper,
     /// Videos and galleries that failed with words meaning their helper is out of date (#1544):
@@ -2393,6 +2400,7 @@ impl App {
             after_stop: Vec::new(),
             confirm_category_delete: None,
             properties: Vec::new(),
+            refresh_wait: None,
             checksums: Vec::new(),
             batch: None,
             video_dlg: None,
@@ -2510,6 +2518,7 @@ impl App {
             last_layout: None,
             queues,
             failures: HashMap::new(),
+            site_rest: queue::SiteRest::default(),
             keeper: Default::default(),
             healing: HashMap::new(),
             heal_retry: Default::default(),
@@ -4409,6 +4418,7 @@ impl App {
                 .as_deref()
                 .and_then(|u| url::Url::parse(u).ok())
                 .filter(|f| f != url && mdm_engine::supported(f)),
+            final_cookies: context.final_cookies.clone().filter(|c| !c.is_empty()),
             post: context.post.clone().map(|body| body.into_bytes().into()),
             on_file_created: Some(mark_hook(url, context.referer.as_deref())),
             // The browser's own download's type: a web page instead is an error (#533).
@@ -4632,6 +4642,14 @@ impl App {
         let interactive = show;
         if interactive {
             self.interactive_starts.insert(id);
+            if let Some(site) = self
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .and_then(|i| crate::freshlink::site(&i.url))
+            {
+                self.site_rest.clear(&site);
+            }
         } else {
             self.interactive_starts.remove(&id);
         }
@@ -4824,6 +4842,9 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
+        if self.refresh_wait.as_ref().is_some_and(|w| w.id == id) {
+            self.refresh_wait = None;
+        }
         if show {
             self.push_started_progress(id);
         }
@@ -6003,6 +6024,9 @@ impl App {
             item.direct = true;
         }
         take_address(item, url.clone());
+        if self.refresh_wait.as_ref().is_some_and(|w| w.id == id) {
+            self.refresh_wait = None;
+        }
         self.rewrite_state(id, false, Some(url.clone()));
         if let Some(item) = self.items.iter().find(|i| i.id == id) {
             for p in self.properties.iter_mut().filter(|p| p.id == id) {
@@ -7415,6 +7439,9 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
+        if self.refresh_wait.as_ref().is_some_and(|w| w.id == id) {
+            self.refresh_wait = None;
+        }
         if show {
             self.push_started_progress(id);
         }
@@ -7470,6 +7497,9 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
+        if self.refresh_wait.as_ref().is_some_and(|w| w.id == id) {
+            self.refresh_wait = None;
+        }
         if show {
             self.push_started_progress(id);
         }
@@ -7734,6 +7764,9 @@ impl App {
         item.error = None;
         item.last_try = Some(model::now_stamp());
         self.dirty = true;
+        if self.refresh_wait.as_ref().is_some_and(|w| w.id == id) {
+            self.refresh_wait = None;
+        }
         if show {
             self.push_started_progress(id);
         }
@@ -8976,17 +9009,24 @@ impl App {
         {
             return Member::Running;
         }
+        let resting = crate::freshlink::site(&i.url)
+            .and_then(|s| self.site_rest.until(&s, now))
+            .is_some();
         match i.status {
             Status::Stopped if self.stopped_by_hand.contains(&id) => Member::Held,
             // A live stream a stop began to save, whose saving failed (its recording left as it
             // was): stopped by the user, not failed; a retry would record over it.
             Status::Error if self.saved_by_hand.contains(&id) => Member::Held,
+            Status::Queued | Status::Stopped if resting => Member::Rested,
             Status::Queued | Status::Stopped => Member::Waiting,
             Status::Downloading => Member::Running,
             // Its archive is tested before it counts as done (#1661).
             Status::Complete if i.testing => Member::Running,
             Status::Complete => Member::Complete,
             Status::Error => {
+                if resting {
+                    return Member::Rested;
+                }
                 let long_ago = now.checked_sub(queue::RETRY_DELAY).unwrap_or(now);
                 let (at, tries) = self.failures.get(&id).copied().unwrap_or((long_ago, 0));
                 Member::Failed { at, tries }
@@ -9486,18 +9526,15 @@ impl App {
                 }
             }
             Cmd::RefreshAddress => {
-                // As IDM: the page the link came from opens, so a fresh link can be taken
-                // there; Properties takes the new address and the download resumes from it.
-                // The page the browser started it from, whole, not its Referer, which is often
-                // the site's home page alone (#607); the Referer when that isn't known.
-                // Until it starts again, it waits for a new address: the browser's next download
-                // of the same file gives it one (`take_fresh_address`).
+                // Opens the source web page so a fresh link can be captured there; a waiting
+                // window stays open until the new link arrives or is cancelled, with a shortcut
+                // to File Properties (#1744).
                 if let Some(id) = target {
-                    let page = self
+                    let info = self
                         .items
                         .iter()
                         .find(|i| i.id == id)
-                        .and_then(|i| i.web_page().map(str::to_owned));
+                        .map(|i| (i.file_name.clone(), i.web_page().map(str::to_owned)));
                     if let Some(item) = self
                         .item(id)
                         .filter(|i| i.live.is_none() && i.status != Status::Complete)
@@ -9509,10 +9546,12 @@ impl App {
                         item.waits_for_address = true;
                         self.dirty = true;
                     }
-                    if let Some(page) = page {
-                        crate::launch::open(page);
+                    if let Some((file_name, page)) = info {
+                        if let Some(page) = &page {
+                            crate::launch::open(page.clone());
+                        }
+                        self.refresh_wait = Some(dialogs::RefreshWait::new(id, file_name, page));
                     }
-                    self.properties(id);
                 }
             }
             Cmd::OpenWith => {
@@ -9697,6 +9736,8 @@ impl App {
             Cmd::ShowMain => self.show_window(ctx),
             Cmd::Export { ef2 } => self.export(ef2),
             Cmd::Import { ef2 } => self.import(ef2),
+            Cmd::ExportSettings => self.export_settings(),
+            Cmd::ImportSettings => self.import_settings(),
             Cmd::LinkGrabber => {
                 self.show_import(Vec::new(), String::new());
                 dialogs::raise(ctx, dialogs::dialog_viewport("grabber"));
@@ -9842,6 +9883,24 @@ impl App {
             }
         }
         for id in failed {
+            let bot_checked = self.items.iter().find(|i| i.id == id).is_some_and(|i| {
+                matches!(
+                    i.snap.as_ref().and_then(|s| s.failure.as_ref()),
+                    Some(mdm_engine::Error::BotCheck)
+                )
+            });
+            if bot_checked
+                && let Some(item) = self.items.iter_mut().find(|i| i.id == id)
+                && let Some(site) = crate::freshlink::site(&item.url)
+            {
+                let wait = self.site_rest.record_bot_check(&site, now);
+                let mins = wait.as_secs() / 60;
+                item.note(crate::i18n::fmt(
+                    // i18n: event log: a site's bot check refused a download, so the queue rests that site for {mins} minute(s)
+                    crate::i18n::t("Site resting for {mins} min after a bot check"),
+                    &[("mins", &mins.to_string())],
+                ));
+            }
             let e = self.failures.entry(id).or_insert((now, 0));
             *e = (now, e.1 + 1);
             for q in &mut self.queues {
@@ -9851,6 +9910,14 @@ impl App {
         for id in &finished {
             self.release_link(*id);
             self.failures.remove(id);
+            if let Some(site) = self
+                .items
+                .iter()
+                .find(|i| i.id == *id)
+                .and_then(|i| crate::freshlink::site(&i.url))
+            {
+                self.site_rest.clear(&site);
+            }
             let renaming = self.apply_deferred_rename(*id);
             if !renaming {
                 // Its archive, when it is to be extracted and its last volume is in (#37).
@@ -9903,6 +9970,12 @@ impl App {
         // The next one's moment ends without a frame of its own otherwise (nothing runs).
         if let Some(&(_, at)) = self.finishing.iter().min_by_key(|(_, at)| *at) {
             ctx.request_repaint_after(progress::SHOWN_WHOLE.saturating_sub(now.duration_since(at)));
+        }
+        if let Some(wake) = self.site_rest.next_wakeup(now) {
+            ctx.request_repaint_after(
+                wake.saturating_duration_since(now)
+                    .min(Duration::from_secs(60)),
+            );
         }
         if any_live {
             // The list redraws as its progress clock ticks (every 250 ms), not a fixed
@@ -10372,15 +10445,23 @@ impl App {
                 // i18n: verb: save the download list to a file
                 Sub(
                     "E&xport",
-                    !self.items.is_empty(),
+                    true,
                     vec![
                         I(
                             "To &IDM export file...",
                             Cmd::Export { ef2: true },
-                            true,
+                            !self.items.is_empty(),
                             false,
                         ),
-                        I("To &text file...", Cmd::Export { ef2: false }, true, false),
+                        I(
+                            "To &text file...",
+                            Cmd::Export { ef2: false },
+                            !self.items.is_empty(),
+                            false,
+                        ),
+                        Sep,
+                        // i18n: verb: export application settings to a JSON file
+                        I("&Settings...", Cmd::ExportSettings, true, false),
                     ],
                 ),
                 // i18n: verb: load downloads from a file
@@ -10400,6 +10481,9 @@ impl App {
                             true,
                             false,
                         ),
+                        Sep,
+                        // i18n: verb: import application settings from a JSON file
+                        I("&Settings...", Cmd::ImportSettings, true, false),
                     ],
                 ),
                 Sep,
@@ -12780,6 +12864,114 @@ impl App {
         }
     }
 
+    /// Tasks → Export → Settings... (#1891): save settings as JSON without secrets.
+    fn export_settings(&mut self) {
+        // i18n: title of the file dialog for Tasks → Export → Settings...
+        let title = crate::i18n::t("Export settings").to_owned();
+        winui::start_pick(&self.ui_ctx, "app-export-settings", move || {
+            crate::winui::file_dialog(&title)
+                .add_filter("JSON", &["json"])
+                .set_file_name("mdm-settings.json")
+                .save_file()
+        });
+    }
+
+    fn export_settings_to(&mut self, path: &std::path::Path) {
+        let json = match self.settings.export_json() {
+            Ok(j) => j,
+            Err(e) => {
+                self.notice = Some((crate::i18n::mark("Export settings"), e.to_string()));
+                return;
+            }
+        };
+        if let Err(e) = std::fs::write(path, json) {
+            self.notice = Some((
+                crate::i18n::mark("Export settings"),
+                crate::i18n::fmt(
+                    // i18n: error when exporting settings to a file; {error} is the OS error
+                    crate::i18n::t("Settings could not be saved: {error}"),
+                    &[("error", &e.to_string())],
+                ),
+            ));
+        }
+    }
+
+    /// Tasks → Import → Settings... (#1891): load settings from JSON.
+    fn import_settings(&mut self) {
+        // i18n: title of the file dialog for Tasks → Import → Settings...
+        let title = crate::i18n::t("Import settings").to_owned();
+        let all = crate::i18n::t("All files").to_owned();
+        winui::start_pick(&self.ui_ctx, "app-import-settings", move || {
+            crate::winui::file_dialog(&title)
+                .add_filter("JSON", &["json"])
+                .add_filter(all, &["*"])
+                .pick_file()
+        });
+    }
+
+    fn import_settings_from(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
+        let Ok(meta) = std::fs::metadata(path) else {
+            self.notice = Some((
+                crate::i18n::mark("Import settings"),
+                // i18n: error when importing settings file that cannot be read
+                crate::i18n::t("The settings file could not be read.").to_owned(),
+            ));
+            return;
+        };
+        if meta.len() > MAX_SETTINGS_BYTES {
+            self.notice = Some((
+                crate::i18n::mark("Import settings"),
+                // i18n: error when importing a settings file larger than 4 MB
+                crate::i18n::t("The settings file is too large.").to_owned(),
+            ));
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            self.notice = Some((
+                crate::i18n::mark("Import settings"),
+                crate::i18n::t("The settings file could not be read.").to_owned(),
+            ));
+            return;
+        };
+        match self.settings.import_json(&text) {
+            Ok(missing) => {
+                crate::i18n::set_lang(self.settings.language.as_deref());
+                crate::theme::language_fonts(ctx);
+                crate::theme::select(&self.settings.theme, ctx);
+                crate::theme::apply_theme(ctx);
+                crate::theme::apply_mode(ctx);
+                self.caption_set = false;
+                self.theme_checked = None;
+                self.dirty = true;
+                ctx.request_repaint();
+                let msg = if missing > 0 {
+                    crate::i18n::fmt(
+                        // i18n: shown after importing settings when {count} credential(s) had no local password and need re-entering
+                        crate::i18n::t(
+                            "Settings imported. {count} account or proxy password(s) were not in the export and need re-entering in Options.",
+                        ),
+                        &[("count", &missing.to_string())],
+                    )
+                } else {
+                    // i18n: shown after importing settings successfully
+                    crate::i18n::t("Settings imported.").to_owned()
+                };
+                self.notice = Some((crate::i18n::mark("Import settings"), msg));
+            }
+            Err(e) => {
+                self.notice = Some((
+                    crate::i18n::mark("Import settings"),
+                    crate::i18n::fmt(
+                        // i18n: error when importing an invalid settings JSON file; {error} is the parser message
+                        crate::i18n::t("Could not import settings: {error}"),
+                        &[("error", &e)],
+                    ),
+                ));
+            }
+        }
+    }
+
     /// The window's place and size, the Categories pane and the node shown, kept in the
     /// settings as they change (so they come back at the next start).
     fn remember_layout(&mut self, ctx: &egui::Context) {
@@ -13003,8 +13195,14 @@ impl App {
         if let Some(path) = winui::picked(ctx, "app-export-txt") {
             self.export_to(&path, false);
         }
+        if let Some(path) = winui::picked(ctx, "app-export-settings") {
+            self.export_settings_to(&path);
+        }
         if let Some(path) = winui::picked(ctx, "app-import") {
             self.import_file(&path);
+        }
+        if let Some(path) = winui::picked(ctx, "app-import-settings") {
+            self.import_settings_from(&path, ctx);
         }
         if let Some(path) = winui::picked(ctx, "app-theme-file") {
             self.add_theme_file(&path, ctx);
@@ -14172,6 +14370,38 @@ impl App {
                 }
             }
         });
+        if let Some(mut rw) = self.refresh_wait.take()
+            && self
+                .items
+                .iter()
+                .any(|i| i.id == rw.id && i.status != Status::Complete)
+        {
+            match rw.show(ctx) {
+                None => {
+                    self.refresh_wait = Some(rw);
+                }
+                Some(dialogs::RefreshWaitAction::OpenPage) => {
+                    if let Some(page) = self
+                        .items
+                        .iter()
+                        .find(|i| i.id == rw.id)
+                        .and_then(|i| i.web_page().map(str::to_owned))
+                    {
+                        crate::launch::open(page);
+                    }
+                    self.refresh_wait = Some(rw);
+                }
+                Some(dialogs::RefreshWaitAction::Properties) => {
+                    self.properties(rw.id);
+                }
+                Some(dialogs::RefreshWaitAction::Cancel) => {
+                    if let Some(item) = self.item(rw.id) {
+                        item.waits_for_address = false;
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
         for c in changes {
             self.apply_properties(c);
         }
@@ -19318,7 +19548,7 @@ mod fresh_address_tests {
     }
 
     /// Refresh download address: the download waits for a new address (until it starts
-    /// again), and File Properties opens for it.
+    /// again), and the waiting dialog opens for it (#1744).
     #[test]
     fn refresh_download_address_waits_for_one() {
         let rt = runtime();
@@ -19329,7 +19559,7 @@ mod fresh_address_tests {
         let mut app = app_with(rt, vec![item]);
         app.run(Cmd::RefreshAddress, Some(1), &egui::Context::default());
         assert!(get(&app, 1).waits_for_address);
-        assert!(app.properties.iter().any(|p| p.id == 1));
+        assert!(app.refresh_wait.as_ref().is_some_and(|w| w.id == 1));
     }
 
     /// Only the browser's own hand-off is taken for a waiting row's address: the same download

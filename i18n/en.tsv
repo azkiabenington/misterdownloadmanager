@@ -192,6 +192,15 @@
 #. button in the Scheduler window
 #. & marks the keyboard shortcut letter: keep one & before a letter of the translation
 	&New queue	&New queue
+#. button in a dialog box
+#. button in Refresh download address waiting window to open the source web page
+#. & marks the keyboard shortcut letter: keep one & before a letter of the translation
+	&Open page	&Open page
+#. button in a dialog box
+#. button in Refresh download address waiting window to open File Properties
+#. & marks the keyboard shortcut letter: keep one & before a letter of the translation
+#. the trailing ... means it opens a window: keep it
+	&Properties...	&Properties...
 #. text in the Scheduler window
 #. & marks the keyboard shortcut letter: keep one & before a letter of the translation
 	&Start now	&Start now
@@ -1046,6 +1055,10 @@
 #. text in errors.rs
 #. a helper (yt-dlp, ffmpeg) couldn't be downloaded: the proxy set in Options ({proxy}, its address) didn't let MDM connect
 	could not connect through the proxy {proxy}	could not connect through the proxy {proxy}
+#. message or event log entry in the main window
+#. error when importing an invalid settings JSON file; {error} is the parser message
+#. {error} = an error message (keep the braces as they are)
+	Could not import settings: {error}	Could not import settings: {error}
 #. text in errors.rs
 #. a helper (yt-dlp, ffmpeg) couldn't be downloaded: its server ({host}) couldn't be reached
 #. {host} = a server name such as "example.com" (keep the braces as they are)
@@ -1534,6 +1547,9 @@
 	Experimental: built from the services' public API documentation, not yet confirmed with real accounts.	Experimental: built from the services' public API documentation, not yet confirmed with real accounts.
 #. message or event log entry in the main window; text in the Options window
 	Export	Export
+#. message or event log entry in the main window
+#. title of the file dialog for Tasks → Export → Settings...
+	Export settings	Export settings
 #. button in the Options window
 #. the trailing ... means it opens a window: keep it
 	Export...	Export...
@@ -1686,6 +1702,8 @@
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Finland	Finland
+#. tab in standard windows
+	First	First
 #. text in the Options window
 	First day of the week:	First day of the week:
 #. text in the Batch download window
@@ -1989,6 +2007,9 @@
 	Ignore file modification time changes when resuming a download	Ignore file modification time changes when resuming a download
 #. message or event log entry in the main window; text in the Options window
 	Import	Import
+#. message or event log entry in the main window
+#. title of the file dialog for Tasks → Import → Settings...
+	Import settings	Import settings
 #. button in the Options window
 #. the trailing ... means it opens a window: keep it
 	Import...	Import...
@@ -3354,6 +3375,9 @@
 #. button in rssdlg.rs
 #. RSS feeds window: fetch the selected feed again now
 	Refresh	Refresh
+#. window title in a dialog box
+#. title of the Refresh download address waiting window
+	Refresh download address	Refresh download address
 #. text in the Link grabber window
 #. Link grabber, a link's status: the remedy from the failure's sentence, for a download link that expired. The sentence is the cell's hover tip
 	Refresh the address	Refresh the address
@@ -3527,6 +3551,8 @@
 	Scheduler	Scheduler
 #. text in langpick.rs
 	Search:	Search:
+#. tab in standard windows
+	Second	Second
 #. text in the Batch download window
 	Second file:	Second file:
 #. window title in a dialog box
@@ -3617,6 +3643,17 @@
 #. a check of Test browser integration: setting it up failed; {error} is the system's own message, in English
 #. {error} = an error message (keep the braces as they are)
 	Setting it up failed: {error}	Setting it up failed: {error}
+#. message or event log entry in the main window
+#. error when exporting settings to a file; {error} is the OS error
+#. {error} = an error message (keep the braces as they are)
+	Settings could not be saved: {error}	Settings could not be saved: {error}
+#. message or event log entry in the main window
+#. shown after importing settings successfully
+	Settings imported.	Settings imported.
+#. message or event log entry in the main window
+#. shown after importing settings when {count} credential(s) had no local password and need re-entering
+#. {count} = a number (keep the braces as they are)
+	Settings imported. {count} account or proxy password(s) were not in the export and need re-entering in Options.	Settings imported. {count} account or proxy password(s) were not in the export and need re-entering in Options.
 #. button in the Options window
 #. button: opens the DNS's details (how it's asked, its servers, a test)
 #. the trailing ... means it opens a window: keep it
@@ -3761,6 +3798,9 @@
 	Site	Site
 #. checkbox in the Find window
 	Site name/Download link/Parent web page/Referer	Site name/Download link/Parent web page/Referer
+#. message or event log entry in the main window
+#. event log: a site's bot check refused a download, so the queue rests that site for {mins} minute(s)
+	Site resting for {mins} min after a bot check	Site resting for {mins} min after a bot check
 #. window title in the Options window; text in the Options window
 #. window title: per-site settings (User-Agent, headers, connections, the browser-like connection) by site pattern
 #. Site rules window: the list's name for screen readers
@@ -4355,6 +4395,12 @@
 #. text in debrid.rs
 #. Options → Accounts: the service doesn't say whether the account is premium (Mega-Debrid, signed in with an API key); a free account's links are refused when downloading
 	the service doesn't say whether it is premium	the service doesn't say whether it is premium
+#. message or event log entry in the main window
+#. error when importing settings file that cannot be read
+	The settings file could not be read.	The settings file could not be read.
+#. message or event log entry in the main window
+#. error when importing a settings file larger than 4 MB
+	The settings file is too large.	The settings file is too large.
 #. tooltip (why a control is greyed) in the Download video window
 #. why Part is greyed in Download video: the site doesn't say how long the video is (a live stream, for one)
 	The site doesn't say how long this video is	The site doesn't say how long this video is
@@ -4639,6 +4685,10 @@
 #. text in errors.rs
 #. Zip preview (#1775): the ZIP's list of files (its table of contents) is larger than MDM reads from a server
 	this ZIP's list of files is too large to read from the server: download the whole archive	this ZIP's list of files is too large to read from the server: download the whole archive
+#. text in errors.rs
+#. a download's error: a file host reported that the file no longer exists or was removed; {site} = the site's name (MediaFire)
+#. {site} = a web site's name such as "example.com" (keep the braces as they are)
+	this {site} file no longer exists or was removed	this {site} file no longer exists or was removed
 #. text in errors.rs
 #. a download's error: the address is a site's web page that needs a browser, not the file; {site} = the site's name (gofile)
 #. {site} = a web site's name such as "example.com" (keep the braces as they are)
@@ -5101,6 +5151,10 @@
 #. message or event log entry in the main window
 #. event log: after Refresh download address, the download waits for the browser's next download of the same file, whose address it takes
 	Waiting for a new address from the browser	Waiting for a new address from the browser
+#. text in a dialog box
+#. body of the Refresh download address waiting window; {file} is the download's file name
+#. \\n starts a new line: break lines where they fit the translation
+	Waiting for a new download address for {file}.\nOpen the download page in your browser and start the download again; MDM will catch the new link and resume where this file stopped.	Waiting for a new download address for {file}.\nOpen the download page in your browser and start the download again; MDM will catch the new link and resume where this file stopped.
 #. text in the Options window
 #. Options → Remote → Pair a device: how long the code stays valid; {time} = minutes:seconds ("9:58")
 #. {time} = a time of day (keep the braces as they are)
@@ -6505,6 +6559,12 @@ menu	&RSS feeds...	&RSS feeds...
 #. menu command in the main window
 #. & marks the keyboard shortcut letter: keep one & before a letter of the translation
 menu	&Scheduler and queues	&Scheduler and queues
+#. menu command in the main window
+#. verb: export application settings to a JSON file
+#. verb: import application settings from a JSON file
+#. & marks the keyboard shortcut letter: keep one & before a letter of the translation
+#. the trailing ... means it opens a window: keep it
+menu	&Settings...	&Settings...
 #. menu command in a download's progress window
 #. right-click menu of a download window's tab row: bring back the tabs taken off with "Hide tab"
 #. & marks the keyboard shortcut letter: keep one & before a letter of the translation

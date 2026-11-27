@@ -5473,6 +5473,17 @@ pub fn expose(resp: &Response, role: egui::Role, label: &str, enabled: bool, on:
     });
 }
 
+/// Expose a tab item inside a `TabList` for screen readers (#1407): `SelectionItem` semantics
+/// (`set_selected`, `set_position_in_set`, `set_size_of_set`) without `Toggled`.
+pub fn expose_tab(resp: &Response, label: &str, selected: bool, pos: usize, total: usize) {
+    expose(resp, egui::Role::Tab, label, true, None);
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_selected(selected);
+        node.set_position_in_set(pos);
+        node.set_size_of_set(total);
+    });
+}
+
 /// A drop-down list for screen readers and UI Automation, whose list (the shared popup) they
 /// can't reach: Set value picks the item of that text (as shown, or as written), Expand and
 /// Collapse open and close the list. Returns the item picked this frame.
@@ -6191,6 +6202,55 @@ mod tab_row_tests {
         // 40 keeps its width; 100 and 120 share the remaining 120.
         assert_eq!(super::width_cap(&[100.0, 40.0, 120.0], 160.0), 60.0);
     }
+
+    #[test]
+    fn tabs_light_exposes_tablist_and_selection_semantics() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tabs = [
+            super::LightTab {
+                label: "First",
+                sel: (4.0, 50.0),
+                unsel: (6.0, 48.0),
+            },
+            super::LightTab {
+                label: "Second",
+                sel: (50.0, 106.0),
+                unsel: (52.0, 104.0),
+            },
+        ];
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = super::tabs_light(
+                ui,
+                egui::Pos2::ZERO,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0)),
+                &tabs,
+                1,
+            );
+        });
+        full.textures_delta.clear();
+        let update = full
+            .platform_output
+            .accesskit_update
+            .expect("accesskit update");
+        let has_tablist = update
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == egui::accesskit::Role::TabList);
+        let tab_nodes: Vec<_> = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::Tab)
+            .collect();
+        assert!(has_tablist, "TabList container exposed");
+        assert_eq!(tab_nodes.len(), 2);
+        for (_, node) in tab_nodes {
+            assert!(node.toggled().is_none(), "tabs must not use Toggled");
+            assert_eq!(node.size_of_set(), Some(2));
+            assert!(node.position_in_set().is_some());
+            assert!(node.is_selected().is_some());
+        }
+    }
 }
 
 /// Light tab control in `rc` (client rect of the whole control): the pane and the tabs.
@@ -6238,6 +6298,21 @@ pub fn tabs_light(
             })
             .collect()
     };
+    let list_rc = rect(Rect::from_min_max(
+        pos2(rc.left(), rc.top()),
+        pos2(rc.right(), t),
+    ));
+    let list_id = widget_id(ui, ("tab-light-list", rc.min.x as i32, rc.min.y as i32));
+    let list_resp = ui.interact(list_rc, list_id, Sense::hover());
+    expose(&list_resp, egui::Role::TabList, "", true, None);
+    ui.ctx().accesskit_node_builder(list_id, |node| {
+        node.set_size_of_set(tabs.len());
+    });
+    let tabs_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rc)
+            .accessibility_parent(list_id),
+    );
     let mut clicked = None;
     let mut draw = |i: usize, tab: &LightTab, sel: bool| {
         let (sel_x, unsel_x, label_x, shown) = &placed[i];
@@ -6253,39 +6328,33 @@ pub fn tabs_light(
         let sense = if sel { Sense::click() } else { pointer_only() };
         let id_of =
             |ui: &Ui, k: usize| widget_id(ui, ("tab-light", rc.min.x as i32, rc.min.y as i32, k));
-        let resp = ui.interact(hit, id_of(ui, i), sense);
+        let resp = tabs_ui.interact(hit, id_of(&tabs_ui, i), sense);
         focus_on_press(&resp);
-        expose(
-            &resp,
-            egui::Role::Tab,
-            crate::i18n::t(tab.label),
-            true,
-            Some(sel),
-        );
-        let resp = enter_is_not_a_click(ui, resp);
+        expose_tab(&resp, crate::i18n::t(tab.label), sel, i, tabs.len());
+        let resp = enter_is_not_a_click(&tabs_ui, resp);
         if resp.clicked() && !sel {
             clicked = Some(i);
         }
         if sel {
-            keep_keys(ui, &resp, true, false, false);
+            keep_keys(&tabs_ui, &resp, true, false, false);
             if resp.has_focus() {
                 let last = tabs.len().saturating_sub(1) as isize;
                 let fwd = if rtl() { -1 } else { 1 };
-                let to = if take_key(ui, egui::Key::ArrowRight) {
+                let to = if take_key(&tabs_ui, egui::Key::ArrowRight) {
                     Some(i as isize + fwd)
-                } else if take_key(ui, egui::Key::ArrowLeft) {
+                } else if take_key(&tabs_ui, egui::Key::ArrowLeft) {
                     Some(i as isize - fwd)
-                } else if take_key(ui, egui::Key::Home) {
+                } else if take_key(&tabs_ui, egui::Key::Home) {
                     Some(0)
-                } else if take_key(ui, egui::Key::End) {
+                } else if take_key(&tabs_ui, egui::Key::End) {
                     Some(last)
                 } else {
                     None
                 };
                 if let Some(to) = to.map(|t| t.clamp(0, last) as usize).filter(|t| *t != i) {
                     clicked = Some(to);
-                    let next = id_of(ui, to);
-                    ui.memory_mut(|m| m.request_focus(next));
+                    let next = id_of(&tabs_ui, to);
+                    tabs_ui.memory_mut(|m| m.request_focus(next));
                 }
             }
         }
@@ -6314,9 +6383,9 @@ pub fn tabs_light(
         let full = crate::i18n::t(tab.label);
         let drawn = text(&p, o.x + label_x, base, shown, LIGHT_TEXT());
         // Over the tab's face (drawn before it, the face hid it).
-        show_focus(ui, &resp, hit.shrink(2.0));
+        show_focus(&tabs_ui, &resp, hit.shrink(2.0));
         if shown != full {
-            full_on_hover(ui, drawn, ("tab-light-label", i), full);
+            full_on_hover(&tabs_ui, drawn, ("tab-light-label", i), full);
         }
     };
     for (i, tab) in tabs.iter().enumerate().filter(|(i, _)| *i != selected) {

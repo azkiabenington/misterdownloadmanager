@@ -107,6 +107,8 @@ struct Message {
     name_guessed: bool,
     /// Where the browser's redirects from `url` ended.
     final_url: Option<String>,
+    /// Cookies for `final_url` when redirects ended on another host or used partitioned storage (#1540).
+    final_cookies: Option<String>,
     /// The browser's own download: its size (bytes, when known) and type.
     size: Option<u64>,
     mime: Option<String>,
@@ -1090,6 +1092,14 @@ fn verdict(
     if m.explicit {
         return Ok(());
     }
+    // #2025: magnet links are governed by Torrent settings, not file-extension rules.
+    if is_magnet(&m.url) {
+        return if rules.takes_torrents() {
+            Ok(())
+        } else {
+            Err(mdm_ipc::capture::Declined::Torrents)
+        };
+    }
     let (name, browser) = (file_name_of(m), browser(m));
     let page = m.referrer.as_deref();
     rules.accepts(&m.url, &name, browser, page)?;
@@ -1147,6 +1157,7 @@ fn to_command(m: Message) -> mdm_ipc::Command {
     });
     mdm_ipc::Command {
         final_url: some(m.final_url).filter(|f| *f != m.url),
+        final_cookies: some(m.final_cookies),
         url: Some(m.url),
         name,
         referer: some(m.referrer),
@@ -1829,9 +1840,24 @@ fn main() {
     }
 }
 
-/// The addresses MDM downloads (mdm_engine::supported): http(s), and ftp links sent from a page
-/// (browsers no longer download ftp themselves).
+/// Maximum length accepted for a magnet URI from the browser (#2025).
+const MAX_MAGNET_LEN: usize = 65_536;
+
+/// Valid `magnet:?` URI carrying an infohash (`xt=urn:btih:` or `xt=urn:btmh:`) (#2025).
+fn is_magnet(url: &str) -> bool {
+    if url.len() > MAX_MAGNET_LEN {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("magnet:?")
+        && (lower.contains("xt=urn:btih:") || lower.contains("xt=urn:btmh:"))
+}
+
+/// The addresses MDM downloads (mdm_engine::supported): http(s), ftp links, and magnet URIs (#2025).
 fn downloadable(url: &str) -> bool {
+    if is_magnet(url) {
+        return true;
+    }
     let scheme = url.split_once("://").map_or("", |(s, _)| s);
     ["http", "https", "ftp", "ftps", "ftpes"]
         .iter()
@@ -3240,5 +3266,39 @@ mod tests {
                 .proxy_pac
                 .is_none()
         );
+    }
+
+    #[test]
+    fn magnet_links_follow_torrent_rule_and_final_cookies_forward() {
+        let mut rules = mdm_ipc::capture::CaptureRules {
+            torrent_handler: Some(true),
+            ..Default::default()
+        };
+        let mag = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test";
+        assert!(downloadable(mag));
+        assert!(!downloadable("magnet:?dn=missing_xt"));
+
+        let m = Message {
+            url: mag.into(),
+            final_url: Some("https://cdn.example/f.bin".into()),
+            final_cookies: Some("cdn=1".into()),
+            ..Default::default()
+        };
+        assert!(verdict(&m, &rules).is_ok());
+
+        rules.torrent_handler = Some(false);
+        assert_eq!(
+            verdict(&m, &rules),
+            Err(mdm_ipc::capture::Declined::Torrents)
+        );
+        let explicit = Message {
+            url: mag.into(),
+            explicit: true,
+            ..Default::default()
+        };
+        assert!(verdict(&explicit, &rules).is_ok());
+
+        let cmd = to_command(m);
+        assert_eq!(cmd.final_cookies.as_deref(), Some("cdn=1"));
     }
 }

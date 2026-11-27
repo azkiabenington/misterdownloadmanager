@@ -2465,13 +2465,9 @@ pub fn limiter_hint(one: Option<u64>, all: Option<u64>) -> Option<String> {
     })
 }
 
-/// The list's Size column: IDM puts two spaces before the unit (`200.00  MB`).
+/// The list's Size column: one space before the unit (`200.00 MB`, #1407).
 pub fn size_list(b: u64) -> String {
-    if english() {
-        size(b).replacen(' ', "  ", 1)
-    } else {
-        size(b)
-    }
+    size(b)
 }
 
 /// `14 sec`, `1 min 22 sec`, `2 hour(s) 5 min`.
@@ -2924,6 +2920,7 @@ mod tests {
         // No size: the list's downloaded bytes are the shown ones too.
         it.size = None;
         assert_eq!(it.status_text(), size_list(25));
+        assert!(!size_list(25 * 1024 * 1024).contains("  "));
     }
 
     /// A stopped item shows its bytes as they are, not the last tick's: after a run ends,

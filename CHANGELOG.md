@@ -5,6 +5,22 @@ Each release's notes on GitHub come from its section here (`## [X.Y.Z]`, see
 
 ## [Unreleased]
 
+### Added
+
+- **Magnet link capture from browser clicks** ([#2025](https://github.com/anefzaoui/misterdownloadmanager/issues/2025)): clicking a `magnet:` link or choosing **Download with Mister Download Manager** from the link menu sends it directly to MDM when torrent handling is enabled, falling back to the browser's handler when disabled or paused.
+- **MediaFire API metadata lookup** ([#2029](https://github.com/anefzaoui/misterdownloadmanager/issues/2029)): MediaFire links query `file/get_info.php` for the real file name and size and report removed or nonexistent files cleanly before falling back to HTML page scraping.
+- **Site backoff after bot checks** ([#2024](https://github.com/anefzaoui/misterdownloadmanager/issues/2024)): when a download queue hits a site's bot check (`2m`, `5m`, `15m`, `30m`), queued items for that site rest without blocking other sites or ending the queue early, and clear immediately on completion or manual retry.
+- **Drag-to-reorder files in Scheduler** ([#1934](https://github.com/anefzaoui/misterdownloadmanager/issues/1934)): drag single or multi-selected rows in a queue's **Files** tab to reorder them directly.
+- **Export and Import Settings** ([#1891](https://github.com/anefzaoui/misterdownloadmanager/issues/1891)): **Tasks → Export → Settings...** and **Tasks → Import → Settings...** save and restore portable JSON settings while omitting passwords, API keys, and machine-bound secrets (preserving matching local credentials on import).
+- **Windows Firewall rule in all-users installer** ([#1663](https://github.com/anefzaoui/misterdownloadmanager/issues/1663)): elevated Windows setups offer a default-checked task to add an inbound Windows Firewall rule for incoming torrent peers and remove it on uninstall.
+- **Refresh download address waiting window** ([#1744](https://github.com/anefzaoui/misterdownloadmanager/issues/1744)): **Refresh download address** opens a non-blocking waiting dialog with shortcuts to reopen the source page, open **Properties**, or cancel waiting, closing automatically when the new link arrives.
+
+### Fixed
+
+- **Redirect and partitioned cookie forwarding** ([#1540](https://github.com/anefzaoui/misterdownloadmanager/issues/1540)): the browser extension forwards `finalCookies` (including partitioned cookies and live `Cookie` headers) when redirects end on another host, and the download engine carries `Set-Cookie` headers across same-host HTTP redirects.
+- **Torrent TCP/uTP dual-port selection** ([#1589](https://github.com/anefzaoui/misterdownloadmanager/issues/1589)): `free_for_both` binds a plain TCP listener first so occupied ports and Windows excluded TCP port ranges are skipped, and session startup retries up to 3 times if uTP loses a port race.
+- **Screen-reader tab semantics and list size spacing** ([#1407](https://github.com/anefzaoui/misterdownloadmanager/issues/1407)): tabs in Options and light dialogs expose `TabList`/`Tab` selection semantics (`selected`, `position_in_set`, `size_of_set`) instead of `Toggled`, and list sizes use a single space before the unit.
+
 ## [0.5.3] - 2026-11-27
 
 ### Added

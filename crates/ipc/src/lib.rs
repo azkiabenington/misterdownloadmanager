@@ -61,6 +61,11 @@ pub struct Command {
     /// From the browser: where its redirects from `url` ended (`url` stays the address asked
     /// for, so an expired signed link can be renewed from it).
     pub final_url: Option<String>,
+    /// From the browser (#1540): cookies for `final_url` when redirects ended on another host
+    /// or used partitioned storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub final_cookies: Option<String>,
     /// From the browser: the size and type its own download had (no need to look them up).
     pub size: Option<u64>,
     pub mime: Option<String>,

@@ -97,6 +97,7 @@ SignedUninstaller=yes
 [CustomMessages]
 lang_en.TaskBrowser=Set up &browser integration (Chrome, Edge, Brave, Firefox)
 lang_en.TaskTorrents=Open .&torrent files and magnet links with {#AppName}
+lang_en.TaskFirewall=Allow {#AppName} through Windows &Firewall (for incoming torrent peers)
 lang_en.TaskStartup=Start {#AppName} when &Windows starts
 lang_en.TaskGroupOther=Other:
 lang_en.Launch=Start {#AppName}
@@ -112,6 +113,7 @@ lang_en.WindowsVersionNotSupported=This is the setup for 32-bit Windows, and thi
 [Tasks]
 Name: "browser"; Description: "{cm:TaskBrowser}"
 Name: "torrents"; Description: "{cm:TaskTorrents}"
+Name: "firewall"; Description: "{cm:TaskFirewall}"; Check: IsAdminInstallMode
 Name: "startup"; Description: "{cm:TaskStartup}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:TaskGroupOther}"; Flags: unchecked
 
@@ -173,6 +175,8 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 [Run]
 Filename: "{app}\{#HostExe}"; Parameters: "--register"; Flags: runhidden; Tasks: browser; Check: not IsAdminInstallMode
 Filename: "{app}\{#HostExe}"; Parameters: "--register --all-users"; Flags: runhidden; Tasks: browser; Check: IsAdminInstallMode
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#AppName}"" program=""{app}\{#AppExe}"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#AppName}"" dir=in action=allow program=""{app}\{#AppExe}"" enable=yes profile=private,public"; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "{app}\{#AppExe}"; Description: "{cm:Launch}"; Flags: nowait postinstall skipifsilent
 ; Update now in MDM runs this setup silently with /relaunch=1: MDM starts again once installed,
 ; as the user (not as the administrator an all-users update asked for).
@@ -181,6 +185,7 @@ Filename: "{app}\{#AppExe}"; Parameters: "/updated"; Flags: nowait runasoriginal
 [UninstallRun]
 Filename: "{app}\{#HostExe}"; Parameters: "--unregister"; Flags: runhidden; RunOnceId: "UnregisterUser"; Check: not IsAdminInstallMode
 Filename: "{app}\{#HostExe}"; Parameters: "--unregister --all-users"; Flags: runhidden; RunOnceId: "UnregisterAll"; Check: IsAdminInstallMode
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#AppName}"" program=""{app}\{#AppExe}"""; Flags: runhidden; RunOnceId: "FirewallRule"; Check: IsAdminInstallMode
 
 [UninstallDelete]
 Type: files; Name: "{app}\com.misterdownloadmanager.host*.json"

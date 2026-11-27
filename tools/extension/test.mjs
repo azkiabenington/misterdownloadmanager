@@ -6058,6 +6058,68 @@ const until = async (what, ms, check) => {
   assert.equal(kept(["PNG", "JPEG", "AVIF", "GIF"], 0, 0), "");
   ok("#1781 Find images: the tab's frames together and typed; the kept ones to Link grabber with the page's context; Download all and selected links send the pictures too, marked");
 }
+
+// #2025: magnet links clicked on a page or via right-click menu reach MDM when torrent handling is enabled.
+{
+  const mag = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=ubuntu";
+  const ask = (f, m) =>
+    new Promise((r) =>
+      f.listeners.message(
+        m,
+        { id: "ours", url: "https://linux.example/dl", tab: { id: 4, url: "https://linux.example/dl", incognito: false } },
+        (v) => r(JSON.parse(JSON.stringify(v))),
+      ),
+    );
+  let f = fakeApi({ firefox: false, rules: { torrents: true } });
+  load(f.api, false);
+  await settle();
+  const taken = await ask(f, { type: "magnet", url: mag });
+  assert.deepEqual(taken, { taken: true });
+  assert.equal(natives(f.calls).find((m) => m.url === mag)?.referrer, "https://linux.example/dl");
+
+  f = fakeApi({ firefox: false, rules: { torrents: false } });
+  load(f.api, false);
+  await settle();
+  const declined = await ask(f, { type: "magnet", url: mag });
+  assert.deepEqual(declined, { taken: false });
+
+  f = fakeApi({ firefox: false, rules: { torrents: true } });
+  load(f.api, false);
+  await settle();
+  await f.listeners.menu({ menuItemId: "mdm-link", linkUrl: mag, pageUrl: "https://linux.example/dl" }, { id: 4, incognito: false });
+  await settle();
+  assert.equal(natives(f.calls).find((m) => m.url === mag)?.explicit, true);
+  ok("#2025 magnet links reach MDM from page clicks and right-click menu");
+}
+
+// #1540: finalCookies + partitioned cookies + live sentCookies merged cleanly with incognito isolation.
+{
+  const f = fakeApi({ firefox: false });
+  load(f.api, false);
+  await settle();
+  f.listeners.sendHeaders({
+    tabId: 1,
+    url: "https://cdn.example/file.zip",
+    incognito: false,
+    requestHeaders: [{ name: "Cookie", value: "cdn=2" }],
+  });
+  f.listeners.determining(
+    {
+      id: 50,
+      url: "https://origin.example/go",
+      finalUrl: "https://cdn.example/file.zip",
+      filename: "C:\\dl\\file.zip",
+      referrer: "https://origin.example/",
+      incognito: false,
+    },
+    () => {},
+  );
+  await settle();
+  const sent = natives(f.calls).find((m) => m.url === "https://origin.example/go");
+  assert.equal(sent?.cookies, "sid=1");
+  assert.equal(sent?.finalCookies, "sid=1; cdn=2");
+  ok("#1540 handOff sends finalCookies with live sentCookies for redirected finalUrl host");
+}
 assert.deepEqual(complaints, [], "nothing written to the console as an error or warning");
 
 console.log(`extension: ${passed} checks passed`);

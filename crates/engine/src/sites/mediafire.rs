@@ -89,6 +89,112 @@ pub(crate) fn expects_file(at: &Url) -> bool {
     at.path() == REPAIR || matches!(first, "file" | "file_premium" | "download")
 }
 
+/// File metadata returned by MediaFire's public `file/get_info.php` API (#2029).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MediafireInfo {
+    pub filename: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+/// Outcome of querying MediaFire's public `file/get_info.php` API (#2029).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ApiInfoOutcome {
+    Found(MediafireInfo),
+    NotFound,
+    Fallback,
+}
+
+/// Extract the MediaFire `quick_key` from a file page URL (`/file/<key>/...`,
+/// `/file_premium/<key>/...`, `/download/<key>...`, `/download_repair.php?qkey=<key>`).
+pub(crate) fn quick_key(url: &Url) -> Option<&str> {
+    if !is_site(url) || is_file_host(url) {
+        return None;
+    }
+    if url.path() == REPAIR {
+        return url
+            .query_pairs()
+            .find(|(k, _)| k == "qkey")
+            .map(|(_, v)| v)
+            .and_then(|_| {
+                url.query()?
+                    .split('&')
+                    .filter_map(|p| p.split_once('='))
+                    .find(|(k, _)| *k == "qkey")
+                    .map(|(_, v)| v)
+                    .filter(|v| is_key(v))
+            });
+    }
+    let mut parts = url.path_segments()?;
+    let first = parts.next()?;
+    let key = parts.next()?;
+    (matches!(first, "file" | "file_premium" | "download") && is_key(key)).then_some(key)
+}
+
+/// MediaFire public API URL (`file/get_info.php`) for a MediaFire file page URL (#2029).
+/// Preserves scheme and port so local test servers work cleanly.
+pub(crate) fn api_info_url(url: &Url) -> Option<Url> {
+    let key = quick_key(url)?;
+    let mut api = url.clone();
+    api.set_host(Some(WWW)).ok()?;
+    api.set_path("/api/1.5/file/get_info.php");
+    api.set_query(Some(&format!("quick_key={key}&response_format=json")));
+    api.set_fragment(None);
+    Some(api)
+}
+
+/// Parse the JSON response from MediaFire's `file/get_info.php` endpoint (#2029).
+pub(crate) fn parse_api_info(body: &[u8]) -> ApiInfoOutcome {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return ApiInfoOutcome::Fallback;
+    };
+    let Some(resp) = root.get("response") else {
+        return ApiInfoOutcome::Fallback;
+    };
+    match resp.get("result").and_then(|v| v.as_str()) {
+        Some("Success") => {
+            let Some(info) = resp.get("file_info") else {
+                return ApiInfoOutcome::Fallback;
+            };
+            let Some(filename) = info
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ApiInfoOutcome::Fallback;
+            };
+            let size = info.get("size").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            });
+            let sha256 = info
+                .get("hash")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|h| h.to_ascii_lowercase());
+            ApiInfoOutcome::Found(MediafireInfo {
+                filename: crate::naming::sanitize(filename),
+                size,
+                sha256,
+            })
+        }
+        Some("Error") => {
+            let code = resp.get("error").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            });
+            if matches!(code, Some(110 | 111 | 112 | 114)) {
+                ApiInfoOutcome::NotFound
+            } else {
+                ApiInfoOutcome::Fallback
+            }
+        }
+        _ => ApiInfoOutcome::Fallback,
+    }
+}
+
 /// What MediaFire's page `page`, answered 200 at `at`, says:
 /// 1. the repair page (an expired address's): the file's page, by the key in its address;
 /// 2. a file's page: its download button's address, on a file host;
@@ -244,5 +350,48 @@ mod tests {
         ] {
             assert!(!expects_file(&url(at)), "{at}");
         }
+    }
+
+    #[test]
+    fn api_info_url_extracts_quick_key_for_file_pages() {
+        assert_eq!(
+            api_info_url(&url(
+                "https://www.mediafire.com/file/k4makp2pk726bmb/Fonts.zip/file"
+            )),
+            Some(url(
+                "https://www.mediafire.com/api/1.5/file/get_info.php?quick_key=k4makp2pk726bmb&response_format=json"
+            ))
+        );
+        assert_eq!(
+            api_info_url(&url(
+                "http://www.mediafire.com:8080/download/k4makp2pk726bmb"
+            )),
+            Some(url(
+                "http://www.mediafire.com:8080/api/1.5/file/get_info.php?quick_key=k4makp2pk726bmb&response_format=json"
+            ))
+        );
+        assert_eq!(api_info_url(&url(FILE)), None);
+        assert_eq!(
+            api_info_url(&url("https://www.mediafire.com/folder/abc123/Stuff")),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_api_info_handles_success_not_found_and_fallback() {
+        let ok = br#"{"response":{"result":"Success","file_info":{"filename":"Fonts.zip","size":"123456","hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}"#;
+        assert_eq!(
+            parse_api_info(ok),
+            ApiInfoOutcome::Found(MediafireInfo {
+                filename: "Fonts.zip".into(),
+                size: Some(123456),
+                sha256: Some(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()
+                ),
+            })
+        );
+        let gone = br#"{"response":{"result":"Error","error":110,"message":"Unknown or invalid QuickKey"}}"#;
+        assert_eq!(parse_api_info(gone), ApiInfoOutcome::NotFound);
+        assert_eq!(parse_api_info(b"not json"), ApiInfoOutcome::Fallback);
     }
 }

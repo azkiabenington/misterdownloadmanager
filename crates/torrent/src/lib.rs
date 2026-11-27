@@ -937,11 +937,12 @@ const PORT_TRIES: usize = 20;
 /// for TCP and UDP: the session before it, stopped, may still be letting its uTP socket go.
 const PORT_WAIT: Duration = Duration::from_secs(2);
 
-/// `port` on the listener `l`'s address (0: one the system gives for UDP), when it is free for
-/// TCP and UDP alike, tried as librqbit binds them (`librqbit::listen`: the TCP listener, then
-/// librqbit-utp's socket on the same number) and let go of at once for it.
+/// `port` on the listener `l`'s address (0: one the system gives for TCP), when it is free for
+/// TCP and UDP alike, tried with plain `std::net::TcpListener` (no `SO_REUSEADDR`, so occupied
+/// ports and Windows excluded TCP port ranges are never returned) and `UdpSocket` while TCP is
+/// still held (#1384, #1589), then released for librqbit.
 fn free_for_both(l: &ListenerOptions, port: u16) -> Option<u16> {
-    use librqbit_dualstack_sockets::{BindOpts, TcpListener, UdpSocket};
+    use librqbit_dualstack_sockets::{BindOpts, UdpSocket};
     // librqbit's own address: every IPv4 address for an IPv4-only session on every address.
     let ip = match l.listen_addr.ip() {
         std::net::IpAddr::V6(v6) if l.ipv4_only && v6.is_unspecified() => {
@@ -950,13 +951,14 @@ fn free_for_both(l: &ListenerOptions, port: u16) -> Option<u16> {
         ip => ip,
     };
     // Without the adapter's device: a port free without it is free with it.
-    let udp = UdpSocket::bind_udp((ip, port).into(), BindOpts::default()).ok()?;
-    let port = udp.bind_addr().port();
-    let tcp = BindOpts {
-        request_dualstack: !l.ipv4_only,
-        ..BindOpts::default()
+    let tcp = std::net::TcpListener::bind((ip, port)).ok()?;
+    let port = tcp.local_addr().ok()?.port();
+    let _udp = if ip.is_ipv4() {
+        drop(std::net::UdpSocket::bind((ip, port)).ok()?);
+        UdpSocket::bind_udp((ip, port).into(), BindOpts::default()).ok()?
+    } else {
+        UdpSocket::bind_udp((ip, port).into(), BindOpts::default()).ok()?
     };
-    TcpListener::bind_tcp((ip, port).into(), tcp).ok()?;
     Some(port)
 }
 
@@ -1105,7 +1107,7 @@ impl Torrents {
             }
             None => true,
         };
-        let port = match (cfg.port, saved) {
+        let mut chosen_port = match (cfg.port, saved) {
             // A port set in Torrent settings is kept: TCP only while UDP can't have it.
             (Some(port), _) => {
                 if !asked_free {
@@ -1128,18 +1130,51 @@ impl Torrents {
             },
             (None, None) => for_both(0).unwrap_or(0),
         };
-        let session = match Session::new_with_opts(output.clone(), opts(port)).await {
-            // The port picked taken since (another program has it now): any other one. A port
-            // set in Torrent settings is kept, and its error says why.
-            Err(e) if cfg.port.is_none() && port != 0 => {
-                tracing::warn!("torrents: can't listen on port {port} ({e:#}); taking another one");
-                Session::new_with_opts(output, opts(for_both(0).unwrap_or(0))).await
+        let session = {
+            let mut attempt = 0usize;
+            loop {
+                let started = match Session::new_with_opts(output.clone(), opts(chosen_port)).await {
+                    // The port picked taken since (another program has it now): any other one. A port
+                    // set in Torrent settings is kept, and its error says why.
+                    Err(e) if cfg.port.is_none() && chosen_port != 0 => {
+                        tracing::warn!(
+                            "torrents: can't listen on port {chosen_port} ({e:#}); taking another one"
+                        );
+                        chosen_port = for_both(0).unwrap_or(0);
+                        Session::new_with_opts(output.clone(), opts(chosen_port)).await
+                    }
+                    started => started,
+                }
+                // With its causes: "error starting listeners: error binding: …" says why (an adapter's
+                // address gone, #143).
+                .map_err(|e| engine(format!("{e:#}")))?;
+
+                // #1589: verify uTP actually held the UDP port when chosen automatically; if another
+                // process grabbed UDP between `free_for_both` and `Session::new_with_opts`, retry.
+                let utp_missed = listening
+                    && cfg.utp
+                    && cfg.port.is_none()
+                    && attempt < 2
+                    && started.listen_addr().is_some_and(|addr| {
+                        let check_ip = if addr.ip().is_unspecified() && v4_only {
+                            std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                        } else {
+                            addr.ip()
+                        };
+                        std::net::UdpSocket::bind((check_ip, addr.port())).is_ok()
+                    });
+                if !utp_missed {
+                    break started;
+                }
+                tracing::warn!(
+                    "torrents: uTP could not hold port {}; retrying with another port",
+                    started.listen_addr().map_or(chosen_port, |a| a.port())
+                );
+                started.stop().await;
+                chosen_port = for_both(0).unwrap_or(0);
+                attempt += 1;
             }
-            started => started,
-        }
-        // With its causes: "error starting listeners: error binding: …" says why (an adapter's
-        // address gone, #143).
-        .map_err(|e| engine(format!("{e:#}")))?;
+        };
         log_network(&session, saved_nodes, listening && cfg.utp);
         if let (true, None, Some(addr)) = (listening, cfg.port, session.listen_addr())
             && saved != Some(addr.port())
@@ -3362,6 +3397,28 @@ mod tests {
         );
         t.stop().await;
         drop(taken);
+    }
+
+    #[tokio::test]
+    async fn free_for_both_rejects_ports_held_by_tcp_or_udp() {
+        let l = ListenerOptions {
+            mode: ListenerMode::TcpAndUtp,
+            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            ipv4_only: true,
+            ..Default::default()
+        };
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port();
+        assert_eq!(free_for_both(&l, tcp_port), None);
+        drop(tcp);
+
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        assert_eq!(free_for_both(&l, udp_port), None);
+        drop(udp);
+
+        let picked = port_for_both(&l).expect("picks a port free for both");
+        assert_ne!(picked, 0);
     }
 
     /// #650: the DHT starts from several public routers, not librqbit's two alone; a test's

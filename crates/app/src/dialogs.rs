@@ -4861,6 +4861,116 @@ impl Confirm {
     }
 }
 
+/// Action chosen in [`RefreshWait`] (#1744).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshWaitAction {
+    OpenPage,
+    Properties,
+    Cancel,
+}
+
+/// Non-blocking waiting window shown after **Refresh download address** (#1744).
+pub struct RefreshWait {
+    pub id: u64,
+    file_name: String,
+    page: Option<String>,
+}
+
+impl RefreshWait {
+    pub fn new(id: u64, file_name: String, page: Option<String>) -> Self {
+        Self {
+            id,
+            file_name,
+            page,
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<RefreshWaitAction> {
+        let key = format!("refresh-wait-{}", self.id);
+        let extra = grow_extra(ctx, &key);
+        let file = crate::i18n::isolate(&self.file_name);
+        let msg = crate::i18n::fmt(
+            // i18n: body of the Refresh download address waiting window; {file} is the download's file name
+            crate::i18n::t(
+                "Waiting for a new download address for {file}.\nOpen the download page in your browser and start the download again; MDM will catch the new link and resume where this file stopped.",
+            ),
+            &[("file", &file)],
+        );
+        let has_page = self.page.is_some();
+        let outcome = window(
+            ctx,
+            "refresh-wait",
+            // i18n: title of the Refresh download address waiting window
+            "Refresh download address",
+            [430.0, 132.0 + extra],
+            false,
+            winui::BG(),
+            |ui, o| {
+                let p = ui.painter().clone();
+                let lines = winui::paragraph(
+                    &p,
+                    o.x + 12.0,
+                    o.y + 22.0,
+                    &msg,
+                    winui::TEXT(),
+                    o.x + 418.0,
+                    14.0,
+                );
+                grow_to(ui.ctx(), &key, lines, 4);
+                let o = o + vec2(0.0, extra);
+                let open_kind = if has_page {
+                    ButtonKind::Default
+                } else {
+                    ButtonKind::Disabled
+                };
+                // i18n: button in Refresh download address waiting window to open the source web page
+                let open_clicked = winui::button(
+                    ui,
+                    r(o, 12.0, 98.0, 110.0, 21.0),
+                    "&Open page",
+                    open_kind,
+                    false,
+                    None,
+                )
+                .clicked();
+                // i18n: button in Refresh download address waiting window to open File Properties
+                let props_clicked = winui::button(
+                    ui,
+                    r(o, 224.0, 98.0, 110.0, 21.0),
+                    "&Properties...",
+                    ButtonKind::Normal,
+                    false,
+                    None,
+                )
+                .clicked();
+                let cancel_clicked = winui::button(
+                    ui,
+                    r(o, 342.0, 98.0, 76.0, 21.0),
+                    "Cancel",
+                    ButtonKind::Normal,
+                    false,
+                    None,
+                )
+                .clicked();
+                if cancel_clicked || winui::escape_pressed(ui) {
+                    Outcome::Done(RefreshWaitAction::Cancel)
+                } else if props_clicked {
+                    Outcome::Done(RefreshWaitAction::Properties)
+                } else if open_clicked && has_page {
+                    Outcome::Done(RefreshWaitAction::OpenPage)
+                } else {
+                    Outcome::Open
+                }
+            },
+        );
+        match outcome {
+            Outcome::Open => None,
+            Outcome::Closed => Some(RefreshWaitAction::Cancel),
+            Outcome::Done(act) => Some(act),
+        }
+    }
+}
+
 /// Delete category (#93): what happens to its downloads is asked each time. Moving them to
 /// General is the default; or they leave the list (a running one can't, so it moves). Files on
 /// disk stay either way.
