@@ -5,6 +5,8 @@ Each release's notes on GitHub come from its section here (`## [X.Y.Z]`, see
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-11-27
+
 ### Added
 
 - **One folder for every download** ([#1973](https://github.com/anefzaoui/misterdownloadmanager/issues/1973)): **Options → Save to** has **One folder for every download**, saving every file in the chosen folder regardless of category while hiding per-category folders and disabling per-category path memory.
