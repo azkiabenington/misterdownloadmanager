@@ -501,19 +501,33 @@ jobs:
           }
           if ($thanks) { $thanks = "`n`n" + $thanks }
           $all = (Get-ChildItem dist -File).FullName
+          $maxBody = 120000
           if ($m.Success -and $m.Groups[1].Value.Trim()) {
             # Links into the repository (docs/x.md) would resolve against the release's page:
             # point them at the tagged files.
             $notes = $m.Groups[1].Value.Trim() -replace '\]\((?![a-z]+:|#)([^)\s]+)\)', '](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/$1)'
-            Set-Content -Encoding utf8 notes.md ($stores + $invite + $notes + $thanks)
+            $body = $stores + $invite + $notes + $thanks
+            if ($body.Length -gt $maxBody) { $body = $body.Substring(0, $maxBody) + "`n`n*(Release notes truncated.)*" }
+            Set-Content -Encoding utf8 notes.md $body
             gh release create "${{ github.ref_name }}" --latest --title $title --notes-file notes.md $all
           } else {
-            Set-Content -Encoding utf8 notes.md ($stores + $invite + $thanks.Trim())
+            $body = $stores + $invite + $thanks.Trim()
+            if ($body.Length -gt $maxBody) { $body = $body.Substring(0, $maxBody) + "`n`n*(Release notes truncated.)*" }
+            Set-Content -Encoding utf8 notes.md $body
             gh release create "${{ github.ref_name }}" --latest --title $title --notes-file notes.md --generate-notes $all
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "gh release create with --generate-notes failed (likely >125k body on first release); retrying without --generate-notes."
+              gh release create "${{ github.ref_name }}" --latest --title $title --notes-file notes.md $all
+            }
           }
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           # The website links to the latest published release: rebuild it now that the files are
           # there (a release made with this token starts no workflow by itself).
           gh workflow run pages.yml --ref main
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not trigger pages.yml (workflow may be disabled); continuing."
+            $global:LASTEXITCODE = 0
+          }
 
   docker:
     # A published Docker image for servers and NAS systems (docs/server.md, Dockerfile).

@@ -1269,7 +1269,13 @@ pub async fn probe_kept(
 /// A client for requests to `url`'s server that aren't downloads (a debrid service's API, #44):
 /// the same proxy, DNS and network adapter as `opts`' downloads.
 pub fn http_client(opts: &Options, url: &Url) -> Result<Client, Error> {
-    client(opts, url, &AsGet::default(), &Default::default())
+    client_with(
+        opts,
+        url,
+        &AsGet::default(),
+        &Default::default(),
+        Redirect::FollowAll,
+    )
 }
 
 /// A client for one request to `url`'s server, as [`http_client`]'s, that follows no redirect
@@ -1278,7 +1284,13 @@ pub fn http_client(opts: &Options, url: &Url) -> Result<Client, Error> {
 /// headers go there (the browser's quality menu reading a stream's manifest, mdm-tools'
 /// `manifest`: the browser's cookie never reaches another server).
 pub fn hop_client(opts: &Options, url: &Url) -> Result<Client, Error> {
-    client_with(opts, url, &AsGet::default(), &Default::default(), false)
+    client_with(
+        opts,
+        url,
+        &AsGet::default(),
+        &Default::default(),
+        Redirect::None,
+    )
 }
 
 /// The file's name: the server's (Content-Disposition), else the service's (#44), else the
@@ -2117,22 +2129,29 @@ fn pages_of(opts: &Options, headers: &HeaderMap) -> Vec<Url> {
 const POOL_IDLE: Duration = Duration::from_secs(15);
 
 /// The client for a download of `url`; a POST download's redirects are noted in `as_get`.
+#[derive(Clone, Copy)]
+enum Redirect {
+    None,
+    FollowAll,
+    FollowExceptCookies,
+}
+
 fn client(
     opts: &Options,
     url: &Url,
     as_get: &AsGet,
     seen: &Arc<crate::server::ServerSeen>,
 ) -> Result<Client, Error> {
-    client_with(opts, url, as_get, seen, true)
+    client_with(opts, url, as_get, seen, Redirect::FollowExceptCookies)
 }
 
-/// [`client`], following redirects (`follow`) or none at all ([`hop_client`]).
+/// [`client`], following redirects (`redirect`) or none at all ([`hop_client`]).
 fn client_with(
     opts: &Options,
     url: &Url,
     as_get: &AsGet,
     seen: &Arc<crate::server::ServerSeen>,
-    follow: bool,
+    redirect: Redirect,
 ) -> Result<Client, Error> {
     let port = url.port_or_known_default().unwrap_or(443);
     let tls_port = Arc::new(std::sync::atomic::AtomicU16::new(port));
@@ -2248,11 +2267,12 @@ fn client_with(
         &opts.trusted_certs,
         tls_port.clone(),
     );
-    let inner = match opts.post {
-        Some(_) => as_get.policy(),
-        None => get_policy(),
+    let inner = match (opts.post.is_some(), redirect) {
+        (true, _) => as_get.policy(),
+        (false, Redirect::FollowAll) => reqwest::redirect::Policy::limited(MAX_REDIRECTS),
+        (false, Redirect::FollowExceptCookies | Redirect::None) => get_policy(),
     };
-    let builder = if !follow {
+    let builder = if matches!(redirect, Redirect::None) {
         builder
             .redirect(reqwest::redirect::Policy::none())
             .referer(false)
