@@ -3623,11 +3623,18 @@ mod tests {
         }
         let addr = seeder.listen_addr().expect("seeder listens");
         let index = |name: &str| meta.files.iter().position(|f| f.path.ends_with(name));
-        let (ia, ib, ic) = (
-            index("a.bin").unwrap(),
-            index("b.bin").unwrap(),
-            index("c.txt").unwrap(),
-        );
+        let ic = index("c.txt").unwrap();
+        // `create_torrent` walks `src` in `read_dir` order: pick the large file adjacent to
+        // `c.txt` as the ticked one so `c.txt` always shares a piece with it.
+        let ib = if ic == 0 { 1 } else { ic - 1 };
+        let ia = 3 - ib - ic;
+        let b = std::fs::read(src.join(&meta.files[ib].path)).unwrap();
+        let b_name = meta.files[ib]
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         // The leecher, as the app runs it: only the files MDM hands over are opened.
         let mut config = offline(&tmp.path().join("s2"));
@@ -3679,7 +3686,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         there.sort();
-        assert_eq!(there, ["b.bin"], "only the ticked file is in the folder");
+        assert_eq!(there, [b_name], "only the ticked file is in the folder");
         let parts = session.join(format!("{h2}.parts"));
         assert!(parts.join(ia.to_string()).is_file(), "a.bin's shared piece");
         assert!(parts.join(ic.to_string()).is_file(), "c.txt's shared piece");
@@ -4139,11 +4146,12 @@ mod tests {
         }
         let addr = seeder.listen_addr().expect("seeder listens");
         let index = |name: &str| meta.files.iter().position(|f| f.path.ends_with(name));
-        let (ia, ib, ic) = (
-            index("a.bin").unwrap(),
-            index("b.bin").unwrap(),
-            index("c.txt").unwrap(),
-        );
+        let ic = index("c.txt").unwrap();
+        // `create_torrent` walks `src` in `read_dir` order: pick the large file adjacent to
+        // `c.txt` as the ticked one so `c.txt` always shares a piece with it.
+        let ib = if ic == 0 { 1 } else { ic - 1 };
+        let ia = 3 - ib - ic;
+        let b = std::fs::read(src.join(&meta.files[ib].path)).unwrap();
         let state = tmp.path().join("s2");
         let session = state.join("session");
         let out = meta.folder_in(&tmp.path().join("got"));
