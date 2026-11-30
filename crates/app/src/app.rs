@@ -4268,12 +4268,9 @@ impl App {
         // Options → Downloads → "Show start download dialog" off: start (or only queue) at once.
         let skip_dialog = !self.settings.show_start_dialog;
         if cmd.later || cmd.silent || skip_dialog {
-            let guessed = cmd.name.is_none();
-            let name = cmd
-                .name
-                .clone()
-                .unwrap_or_else(|| crate::model::browser_guess(&url, &cmd));
-            let name = mdm_engine::naming::sanitize(&name);
+            let browser_name = crate::model::browser_name(&url, &cmd);
+            let guessed = browser_name.is_none();
+            let name = browser_name.unwrap_or_else(|| crate::model::browser_guess(&url, &cmd));
             // The automation API's `category` (by its key) and `queue` (by name), when given.
             let category = cmd
                 .category
@@ -5989,11 +5986,8 @@ impl App {
         if !from_browser {
             return false;
         }
-        let name = cmd
-            .name
-            .clone()
+        let name = crate::model::browser_name(url, cmd)
             .unwrap_or_else(|| crate::model::browser_guess(url, cmd));
-        let name = mdm_engine::naming::sanitize(&name);
         let page = cmd.page_url.as_deref().filter(|p| !p.is_empty());
         let offer = crate::freshlink::Offer {
             url,
@@ -15510,12 +15504,9 @@ impl App {
             }
         }
         for (url, login, context) in unseen {
-            let guessed = context.name.is_none();
-            let name = context
-                .name
-                .clone()
-                .unwrap_or_else(|| crate::model::browser_guess(&url, &context));
-            let name = mdm_engine::naming::sanitize(&name);
+            let browser_name = crate::model::browser_name(&url, &context);
+            let guessed = browser_name.is_none();
+            let name = browser_name.unwrap_or_else(|| crate::model::browser_guess(&url, &context));
             let category = Category::of(&name);
             let dir = self.settings.download_dir(category, &self.downloads);
             // Numbered on as it starts if the name is taken then (#743): no disk here.

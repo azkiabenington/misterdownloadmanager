@@ -1501,11 +1501,7 @@ impl FileInfo {
     ) -> Self {
         let direct = crate::debrid::browser_started(&context);
         let through = route.through(&new.url);
-        let from_browser = context
-            .name
-            .as_deref()
-            .map(mdm_engine::naming::sanitize)
-            .filter(|n| !n.is_empty());
+        let from_browser = crate::model::browser_name(&new.url, &context);
         let name = from_browser
             .clone()
             .unwrap_or_else(|| crate::model::browser_guess(&new.url, &context));
@@ -6619,6 +6615,65 @@ mod tests {
         assert_eq!(fi.remembered(), None);
         fi.set_category(Category::Music);
         assert_eq!(fi.dest().parent(), Some(d.path()));
+    }
+
+    #[test]
+    fn google_drive_endpoint_guess_from_browser_triggers_probe() {
+        let drive_url = Url::parse(
+            "https://drive.usercontent.google.com/download?id=11LIV4mpnDIyegHjWP-LU2SM0smt6167Y&export=download&authuser=1",
+        )
+        .unwrap();
+        let guess_cmd = mdm_ipc::Command {
+            name: Some("download.mp4".into()),
+            mime: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(crate::model::browser_name(&drive_url, &guess_cmd), None);
+
+        let d = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let fi = FileInfo::new(
+            NewUrl {
+                url: drive_url.clone(),
+                login: None,
+            },
+            guess_cmd,
+            crate::app::RequestParts {
+                headers: Default::default(),
+                opts: Default::default(),
+            },
+            crate::debrid::Route::default(),
+            d.path().to_path_buf(),
+            Vec::new(),
+            rt.handle(),
+            &ctx,
+        );
+        assert!(fi.name_guessed(), "download.mp4 on Drive must probe server");
+
+        let real_cmd = mdm_ipc::Command {
+            name: Some("RACE_-_F1_2026.mp4".into()),
+            mime: Some("video/mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::model::browser_name(&drive_url, &real_cmd).as_deref(),
+            Some("RACE_-_F1_2026.mp4")
+        );
+
+        let other_url = Url::parse("https://cdn.test/download.mp4").unwrap();
+        assert_eq!(
+            crate::model::browser_name(
+                &other_url,
+                &mdm_ipc::Command {
+                    name: Some("download.mp4".into()),
+                    mime: Some("video/mp4".into()),
+                    ..Default::default()
+                },
+            )
+            .as_deref(),
+            Some("download.mp4")
+        );
     }
 
     #[test]

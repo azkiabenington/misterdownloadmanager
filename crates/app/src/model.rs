@@ -415,6 +415,43 @@ pub fn browser_guess(url: &url::Url, context: &mdm_ipc::Command) -> String {
     )
 }
 
+/// The file name the browser sent (`context.name`), sanitized, or `None` when the browser
+/// only guessed a Google Drive endpoint name (`download.mp4`, `uc.mp4`, `view.mp4`, etc.)
+/// instead of the server's own `Content-Disposition` name.
+pub fn browser_name(url: &url::Url, context: &mdm_ipc::Command) -> Option<String> {
+    let name = context
+        .name
+        .as_deref()
+        .map(mdm_engine::naming::sanitize)
+        .filter(|n| !n.is_empty())?;
+    let final_url = context
+        .final_url
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok());
+    fn strip_copy(s: &str) -> &str {
+        s.strip_suffix(')')
+            .and_then(|b| b.rsplit_once(" ("))
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            .map_or(s, |(base, _)| base)
+    }
+    let name_stem = strip_copy(name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s));
+    let is_drive_guess = |u: &url::Url| {
+        if !mdm_engine::sites::gdrive::is_drive_host(u) {
+            return false;
+        }
+        if name.eq_ignore_ascii_case(&browser_guess(u, context)) {
+            return true;
+        }
+        let seg = mdm_engine::naming::address_name(u);
+        let seg_stem = seg.rsplit_once('.').map_or(seg.as_str(), |(s, _)| s);
+        !seg_stem.is_empty() && name_stem.eq_ignore_ascii_case(seg_stem)
+    };
+    if is_drive_guess(url) || final_url.as_ref().is_some_and(is_drive_guess) {
+        return None;
+    }
+    Some(name)
+}
+
 /// The category's folder: the one chosen in Options → Save to (or remembered from Download
 /// File Info), else the default under [`default_downloads`] (#556).
 pub fn category_folder(cat: Category, downloads: &Path, dirs: &[(String, String)]) -> PathBuf {

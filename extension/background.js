@@ -2781,10 +2781,21 @@ function noName(suggest) {
 // `download` name) stays the browser's.
 function addressNamed(item, url, name) {
   const mime = String(item.mime || "").toLowerCase();
-  if (!mime || !openedTypes.some((m) => mime.startsWith(m))) return false;
-  const stem = (n) => splitExtension(n)[0].toLowerCase();
   const own = addressName(url);
-  return Boolean(own) && stem(name) === stem(own);
+  if (!own) return false;
+  const stem = (n) => splitExtension(n)[0].toLowerCase();
+  if (stem(name) !== stem(own)) return false;
+  // After an MV3 service-worker wake-up, `openedTypes` hasn't run `syncOpenedRule()` yet:
+  // fall back to the stored `rules` so the browser's URL-guessed name stays marked.
+  const activeOpened = openedTypesSynced
+    ? openedTypes
+    : status && status.why && status.why !== "update-app"
+      ? []
+      : openedMimes(rules);
+  if (mime && activeOpened.some((m) => mime.startsWith(m))) return true;
+  // An untyped endpoint (/download, /uc, /stream, download.php) whose browser name only adds an
+  // extension to that address segment (e.g. download.mp4) is an address guess, not a server name.
+  return untyped(own) && Boolean(splitExtension(name)[1]);
 }
 
 if (SAFARI) {
@@ -2829,7 +2840,7 @@ if (SAFARI) {
     } catch {
       // Not pausable (no resume support), or finished already.
     }
-    const taken = await offer(item, url, name).catch(() => false);
+    const taken = await offer(item, url, name, addressNamed(item, url, name)).catch(() => false);
     if (taken) drop(item);
     else if (paused) ext.downloads.resume(item.id).catch(() => {});
   });
@@ -2864,6 +2875,7 @@ const OPENED = {
 };
 const OPENED_RULE = 1;
 let openedTypes = [];
+let openedTypesSynced = false;
 
 // Options' excluded sites as the rule needs them, read as the app reads them: `example.com` and
 // `*.example.com` alike are the domain and its subdomains (#1049), a rule's domain condition. As
@@ -2894,6 +2906,7 @@ async function syncOpenedRule() {
   const { paused } = await ext.storage.local.get({ paused: false });
   const { why } = await readStatus();
   openedTypes = paused || (why && why !== "update-app") ? [] : openedMimes(rules);
+  openedTypesSynced = true;
   const dnr = ext.declarativeNetRequest;
   if (FIREFOX || !dnr || !dnr.updateSessionRules) return;
   const hosts = excludedHosts();

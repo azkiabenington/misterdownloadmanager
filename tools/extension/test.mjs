@@ -807,6 +807,35 @@ const ok = (what) => {
     assert.equal(m.nameGuessed, undefined, url);
     assert.equal(m.filename, filename);
   }
+  // Google Drive's /download endpoint when Chrome guessed download.mp4 instead of the server's
+  // Content-Disposition name: treated as guessed even with `opened` off or after a service-worker
+  // restart (before syncOpenedRule runs), while a real Drive name stays untouched.
+  {
+    const gdriveUrl = "https://drive.usercontent.google.com/download?id=11LIV4mpnDIyegHjWP-LU2SM0smt6167Y&export=download&authuser=1";
+    const mGuess = await offered({ url: gdriveUrl, finalUrl: gdriveUrl, filename: "download.mp4", mime: "video/mp4" });
+    assert.equal(mGuess.nameGuessed, true, "Google Drive download.mp4 is marked guessed");
+    const mReal = await offered({ url: gdriveUrl, finalUrl: gdriveUrl, filename: "RACE_-_F1_2026.mp4", mime: "video/mp4" });
+    assert.equal(mReal.nameGuessed, undefined, "Google Drive real filename is kept");
+    assert.equal(mReal.filename, "RACE_-_F1_2026.mp4");
+
+    const sw = fakeApi({ firefox: false, types: "MKV MP4 ZIP" });
+    await sw.api.storage.local.set({
+      rules: { types: "MKV MP4 ZIP", capture: true, excludedSites: "", excludedAddresses: [], opened: true, minKb: 0, torrents: true, at: Date.now() },
+    });
+    load(sw.api, false);
+    sw.listeners.determining({ id: 350, url: "https://cdn.test/v/9f3/main.mkv?token=a1", finalUrl: "https://cdn.test/v/9f3/main.mkv?token=a1", filename: "main.mkv", mime: "video/x-matroska", totalBytes: 1 << 20 }, () => {});
+    await settle();
+    const [woken] = natives(sw.calls);
+    assert.equal(woken.nameGuessed, true, "service-worker wake-up keeps openedTypes from stored rules");
+
+    const openedOff = fakeApi({ firefox: false, types: "MP4", rules: { opened: false } });
+    load(openedOff.api, false);
+    await settle();
+    openedOff.listeners.determining({ id: 351, url: gdriveUrl, finalUrl: gdriveUrl, filename: "download.mp4", mime: "video/mp4", totalBytes: 1 << 20 }, () => {});
+    await settle();
+    const [untypedGuess] = natives(openedOff.calls);
+    assert.equal(untypedGuess.nameGuessed, true, "untyped /download endpoint with mime extension is marked guessed even when opened is off");
+  }
   ok("#948 Chromium: a name only the address gave is sent as a guess; the rule keeps attachments");
 }
 
