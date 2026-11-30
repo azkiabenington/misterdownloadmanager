@@ -5,6 +5,8 @@ Each release's notes on GitHub come from its section here (`## [X.Y.Z]`, see
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-11-30
+
 ### Added
 
 - **Magnet link capture from browser clicks** ([#2025](https://github.com/anefzaoui/misterdownloadmanager/issues/2025)): clicking a `magnet:` link or choosing **Download with Mister Download Manager** from the link menu sends it directly to MDM when torrent handling is enabled, falling back to the browser's handler when disabled or paused.
@@ -17,6 +19,7 @@ Each release's notes on GitHub come from its section here (`## [X.Y.Z]`, see
 
 ### Fixed
 
+- **Google Drive download filename resolution**: when the browser reports a generic Drive endpoint name (`download.mp4`, `uc.mp4`, etc.) instead of the server's `Content-Disposition` name — including after Chromium MV3 service worker restarts or when `opened` capture is off — the extension marks the name as guessed and MDM probes the server for the real filename.
 - **Redirect and partitioned cookie forwarding** ([#1540](https://github.com/anefzaoui/misterdownloadmanager/issues/1540)): the browser extension forwards `finalCookies` (including partitioned cookies and live `Cookie` headers) when redirects end on another host, and the download engine carries `Set-Cookie` headers across same-host HTTP redirects.
 - **Torrent TCP/uTP dual-port selection** ([#1589](https://github.com/anefzaoui/misterdownloadmanager/issues/1589)): `free_for_both` binds a plain TCP listener first so occupied ports and Windows excluded TCP port ranges are skipped, and session startup retries up to 3 times if uTP loses a port race.
 - **Screen-reader tab semantics and list size spacing** ([#1407](https://github.com/anefzaoui/misterdownloadmanager/issues/1407)): tabs in Options and light dialogs expose `TabList`/`Tab` selection semantics (`selected`, `position_in_set`, `size_of_set`) instead of `Toggled`, and list sizes use a single space before the unit.
